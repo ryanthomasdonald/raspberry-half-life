@@ -49,7 +49,7 @@ board files), and Opposing Force and Blue Shift.
   waits for the screen, then reads the input. With vsync on, the engine
   ignores `fps_max`.
 * **Lighting is monochrome**: the renderer averages the lightmap's three
-  colours (Half-Life's own software renderer shows coloured light).
+  colours, so coloured lights look white.
 
 ## Upstream bugs fixed
 

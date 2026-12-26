@@ -1,11 +1,78 @@
-/.buildroot/
-/output-*/
-/build-pc/
-
-# Half-Life's files are Valve's: never commit them. (Bring your own copy.)
+# --- Half-Life's files are Valve's: never commit them. (Bring your own copy.)
 /valve/
+/valve_hd/
+/gearbox/
+/gearbox_hd/
+/bshift/
+/bshift_hd/
+/tfc/
 /Half-Life/
 *.bsp
 *.wad
 *.WAD
 *.pak
+*.PAK
+
+# --- Build output
+/.buildroot/
+/output-*/
+/build-pc/
+/dist/
+/xash3d/build/
+*.img
+*.img.xz
+*.o
+*.d
+.lock-waf*
+.waf3-*/
+__pycache__/
+*.py[cod]
+
+# --- Test pictures and sound (scripts/pc-run.sh)
+*.ppm
+
+# --- macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+.AppleDB
+.AppleDesktop
+Network Trash Folder
+Temporary Items
+.apdisk
+
+# --- Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+[Dd]esktop.ini
+$RECYCLE.BIN/
+*.stackdump
+*.lnk
+
+# --- Linux
+*~
+.fuse_hidden*
+.directory
+.Trash-*
+.nfs*
+
+# --- Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+*.sublime-workspace
+
+# --- Private settings
+.env
+.env.local
