@@ -14,6 +14,7 @@ GNU General Public License for more details.
 */
 
 #include "r_local.h"
+#include "sw_encoding.h"
 
 /*
 =============
@@ -104,20 +105,20 @@ static void R_DrawStretchPicImplementation( int x, int y, int w, int h, int s1, 
 
 			if( transparent )
 			{
-				alpha &= src >> ( 16 - 3 );
-				src = src << 3;
+				alpha = ( alpha * ( src >> 13 ) + 3 ) / 7;
+				src = PIXEL_UNPACK_ALPHA( src );
 			}
 
 			if( alpha == 0 )
 				continue;
 
 			if( vid.color != COLOR_WHITE )
-				src = vid.modmap[( src & 0xff00 ) | ( vid.color >> 8 )] << 8 | ( src & vid.color & 0xff ) | (( src & 0xff ) >> 3 );
+				src = BLEND_COLOR( src, vid.color );
 
 			if( vid.rendermode == kRenderTransAdd )
 			{
 				pixel_t screen = dest[u];
-				dest[u] = vid.addmap[( src & 0xff00 ) | ( screen >> 8 )] << 8 | ( screen & 0xff ) | (( src & 0xff ) >> 0 );
+				dest[u] = BLEND_ADD( src, screen );
 			}
 			else if( vid.rendermode == kRenderScreenFadeModulate )
 			{
@@ -127,7 +128,7 @@ static void R_DrawStretchPicImplementation( int x, int y, int w, int h, int s1, 
 			else if( alpha < 7 ) // && (vid.rendermode == kRenderTransAlpha || vid.rendermode == kRenderTransTexture ) )
 			{
 				pixel_t screen = dest[u];                    //  | 0xff & screen & src ;
-				dest[u] = BLEND_ALPHA( alpha, src, screen ); // vid.alphamap[( alpha << 16)|(src & 0xff00)|(screen>>8)] << 8 | (screen & 0xff) >> 3 | ((src & 0xff) >> 3);
+				dest[u] = BLEND_ALPHA( alpha, src, screen );
 			}
 			else
 				dest[u] = src;
@@ -171,18 +172,17 @@ void GAME_EXPORT R_DrawStretchPic( float x, float y, float w, float h, float s1,
 Draw_Fill
 
 One colour over a rectangle: the HUD's bars, the console's background, and the
-screen fades. Done in full 565 precision: the blending tables everything else
-uses have two bits of blue and seven opacities, which turned fades from black
-purple and orange. Large fills go through a table of what becomes of each of the
+screen fades. Blended exactly, with all 256 opacities (everything else has 8):
+a fade from black must be smooth. Large fills go through a table of what becomes of each of the
 65536 pixel values, made again only when the colour changes.
 =============
 */
 static struct
 {
 	qboolean built;
-	pixel_t  to565[65536];   // pixel_t -> 565
-	pixel_t  from565[65536];
-	pixel_t  map[65536];     // the current colour's
+	int      decode5[32], decode6[64];       // a channel's bits -> shown value, 0..1023
+	byte     encode5[1024], encode6[1024];
+	pixel_t  map[65536];                     // the current colour's
 	byte     rgba[4];
 	int      mode;
 	qboolean map_valid;
@@ -190,49 +190,34 @@ static struct
 
 static void Draw_FillInit( void )
 {
-	for( uint i = 0; i < 65536; i++ )
+	for( int i = 0; i < 32; i++ )
+		fill.decode5[i] = SW_Decode( i, 31 ) * 1023.0 + 0.5;
+	for( int i = 0; i < 64; i++ )
+		fill.decode6[i] = SW_Decode( i, 63 ) * 1023.0 + 0.5;
+	for( int i = 0; i < 1024; i++ )
 	{
-		// as in R_BuildScreenMap
-		const uint m = i >> 8, j = i & 255;
-		const uint r = (( m >> 5 ) & 7 ) << 2 | MOVE_BIT( j, 5, 1 ) | MOVE_BIT( j, 2, 0 );
-		const uint g = (( m >> 2 ) & 7 ) << 3 | MOVE_BIT( j, 7, 2 ) | MOVE_BIT( j, 4, 1 ) | MOVE_BIT( j, 1, 0 );
-		const uint b = ( m & 3 ) << 3 | MOVE_BIT( j, 6, 2 ) | MOVE_BIT( j, 3, 1 ) | MOVE_BIT( j, 0, 0 );
-		const pixel_t c = r << 11 | g << 5 | b;
-
-		fill.to565[i] = c;
-		fill.from565[c] = i;
+		fill.encode5[i] = SW_Encode( i / 1023.0, 31 );
+		fill.encode6[i] = SW_Encode( i / 1023.0, 63 );
 	}
 	fill.built = true;
 }
 
+static inline int Draw_FillChannel( int shown, int mode, int c, int a )
+{
+	if( mode == kRenderTransAdd )
+		return Q_min( shown + ( c * a * 1023 + 32512 ) / 65025, 1023 );
+	if( mode == kRenderScreenFadeModulate )
+		return ( shown * c + 127 ) / 255;
+	return ( shown * 255 * ( 255 - a ) + c * a * 1023 + 32512 ) / 65025;
+}
+
 static inline pixel_t Draw_FillPixel( pixel_t screen, int mode, const uint *c, uint a )
 {
-	const pixel_t s = fill.to565[screen];
-	uint r = s >> 11, g = ( s >> 5 ) & 63, b = s & 31;
+	const int r = Draw_FillChannel( fill.decode5[screen >> 11], mode, c[0], a );
+	const int g = Draw_FillChannel( fill.decode6[screen >> 5 & 63], mode, c[1], a );
+	const int b = Draw_FillChannel( fill.decode5[screen & 31], mode, c[2], a );
 
-	if( mode == kRenderTransAdd )
-	{
-		r += ( c[0] * a * 31 + 32512 ) / 65025;
-		g += ( c[1] * a * 63 + 32512 ) / 65025;
-		b += ( c[2] * a * 31 + 32512 ) / 65025;
-		r = Q_min( r, 31 );
-		g = Q_min( g, 63 );
-		b = Q_min( b, 31 );
-	}
-	else if( mode == kRenderScreenFadeModulate )
-	{
-		r = ( r * c[0] + 127 ) / 255;
-		g = ( g * c[1] + 127 ) / 255;
-		b = ( b * c[2] + 127 ) / 255;
-	}
-	else
-	{
-		r = ( r * 255 * ( 255 - a ) + c[0] * a * 31 + 32512 ) / 65025;
-		g = ( g * 255 * ( 255 - a ) + c[1] * a * 63 + 32512 ) / 65025;
-		b = ( b * 255 * ( 255 - a ) + c[2] * a * 31 + 32512 ) / 65025;
-	}
-
-	return fill.from565[r << 11 | g << 5 | b];
+	return fill.encode5[r] << 11 | fill.encode6[g] << 5 | fill.encode5[b];
 }
 
 void Draw_Fill( int x, int y, int w, int h )

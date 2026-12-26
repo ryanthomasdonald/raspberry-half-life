@@ -1,4 +1,5 @@
 #include "r_local.h"
+#include "sw_encoding.h"
 #define APIENTRY_LINKAGE static
 #include "../gl/gl_export.h"
 
@@ -338,174 +339,67 @@ static int COUNT_BITS( uint mask )
 	return i;
 }
 
+// the screen's colour for every pixel value, in its own format
 static void R_BuildScreenMap( void )
 {
-	uint rshift = FIRST_BIT( swblit.rmask ), gshift = FIRST_BIT( swblit.gmask ), bshift = FIRST_BIT( swblit.bmask );
-	uint rbits = COUNT_BITS( swblit.rmask ), gbits = COUNT_BITS( swblit.gmask ), bbits = COUNT_BITS( swblit.bmask );
-	uint rmult = BIT( rbits ), gmult = BIT( gbits ), bmult = BIT( bbits );
-	uint rdiv = MASK( 5 ), gdiv = MASK( 6 ), bdiv = MASK( 5 );
+	const uint rshift = FIRST_BIT( swblit.rmask ), gshift = FIRST_BIT( swblit.gmask ), bshift = FIRST_BIT( swblit.bmask );
+	const uint rmax = MASK( COUNT_BITS( swblit.rmask )), gmax = MASK( COUNT_BITS( swblit.gmask )), bmax = MASK( COUNT_BITS( swblit.bmask ));
 
-	gEngfuncs.Con_Printf( "Blit table: %d %d %d %d %d %d\n", rmult, gmult, bmult, rdiv, gdiv, bdiv );
-
-#ifdef SEPARATE_BLIT
-	for( int i = 0; i < 256; i++ )
+	for( uint i = 0; i < 65536; i++ )
 	{
-		unsigned int r, g, b;
+		const uint c = SW_PixelToXRGB( i );
+		const uint r = (( c >> 16 & 255 ) * rmax + 127 ) / 255;
+		const uint g = (( c >> 8 & 255 ) * gmax + 127 ) / 255;
+		const uint b = (( c & 255 ) * bmax + 127 ) / 255;
+		const uint out = r << rshift | g << gshift | b << bshift;
 
-		// 332 to 565
-		r = (( i >> ( 8 - 3 )) << 2 ) & MASK( 5 );
-		g = (( i >> ( 8 - 3 - 3 )) << 3 ) & MASK( 6 );
-		b = (( i >> ( 8 - 3 - 3 - 2 )) << 3 ) & MASK( 5 );
-		vid.screen_major[i] = r << ( 6 + 5 ) | ( g << 5 ) | b;
-
-
-		// restore minor GBRGBRGB
-		r = MOVE_BIT( i, 5, 1 ) | MOVE_BIT( i, 2, 0 );
-		g = MOVE_BIT( i, 7, 2 ) | MOVE_BIT( i, 4, 1 ) | MOVE_BIT( i, 1, 0 );
-		b = MOVE_BIT( i, 6, 2 ) | MOVE_BIT( i, 3, 1 ) | MOVE_BIT( i, 0, 0 );
-		vid.screen_minor[i] = r << ( 6 + 5 ) | ( g << 5 ) | b;
-
+		if( swblit.bpp == 2 )
+			vid.screen[i] = out;
+		else
+			vid.screen32[i] = out;
 	}
-#else
-	for( int i = 0; i < 256; i++ )
-	{
-		unsigned int r, g, b, major, j;
-
-		// 332 to 565
-		r = (( i >> ( 8 - 3 )) << 2 ) & MASK( 5 );
-		g = (( i >> ( 8 - 3 - 3 )) << 3 ) & MASK( 6 );
-		b = (( i >> ( 8 - 3 - 3 - 2 )) << 3 ) & MASK( 5 );
-		// major = r << (6 + 5) | (g << 5) | b;
-		major = ( r * rmult / rdiv ) << rshift | ( g * gmult / gdiv ) << gshift | ( b * bmult / bdiv ) << bshift;
-
-
-		for( j = 0; j < 256; j++ )
-		{
-			uint minor;
-			// restore minor GBRGBRGB
-			r = MOVE_BIT( j, 5, 1 ) | MOVE_BIT( j, 2, 0 );
-			g = MOVE_BIT( j, 7, 2 ) | MOVE_BIT( j, 4, 1 ) | MOVE_BIT( j, 1, 0 );
-			b = MOVE_BIT( j, 6, 2 ) | MOVE_BIT( j, 3, 1 ) | MOVE_BIT( j, 0, 0 );
-			// vid.screen[(i<<8)|j] = r << (6 + 5) | (g << 5) | b | major;
-			minor = ( r * rmult / rdiv ) << rshift | ( g * gmult / gdiv ) << gshift | ( b * bmult / bdiv ) << bshift;
-
-			if( swblit.bpp == 2 )
-				vid.screen[( i << 8 ) | j] = major | minor;
-			else
-				vid.screen32[( i << 8 ) | j] = major | minor;
-
-		}
-
-	}
-#endif
 }
 
-#define FOR_EACH_COLOR( x ) for( r ## x = 0; r ## x < BIT( 3 ); r ## x++ ) for( g ## x = 0; g ## x < BIT( 3 ); g ## x++ ) for( b ## x = 0; b ## x < BIT( 2 ); b ## x++ )
+/*
+========================
+R_InitColors
 
-static void R_BuildBlendMaps( void )
+The tables of the pixels' encoding, and every pixel value at every light level.
+Needed before the first texture is loaded
+========================
+*/
+void R_InitColors( void )
 {
-	unsigned int r1, g1, b1;
-	unsigned int r2, g2, b2;
+	static qboolean done;
+	byte lit5[32][32], lit6[32][64];
 
-	FOR_EACH_COLOR( 1 ) FOR_EACH_COLOR( 2 )
+	if( done )
+		return;
+	done = true;
+
+	for( int i = 0; i < 256; i++ )
 	{
-		unsigned int   r, g, b;
-		unsigned short index1 = r1 << ( 2 + 3 ) | g1 << 2 | b1;
-		unsigned short index2 = ( r2 << ( 2 + 3 ) | g2 << 2 | b2 ) << 8;
-
-		r = r1 + r2;
-		g = g1 + g2;
-		b = b1 + b2;
-		if( r > MASK( 3 ))
-			r = MASK( 3 );
-		if( g > MASK( 3 ))
-			g = MASK( 3 );
-		if( b > MASK( 2 ))
-			b = MASK( 2 );
-
-		vid.addmap[index2 | index1] = r << ( 2 + 3 ) | g << 2 | b;
-		r = r1 * r2 / MASK( 3 );
-		g = g1 * g2 / MASK( 3 );
-		b = b1 * b2 / MASK( 2 );
-
-		vid.modmap[index2 | index1] = r << ( 2 + 3 ) | g << 2 | b;
-	}
-	for( unsigned int i = 0; i < 8192; i++ )
-	{
-		unsigned int   r, g, b;
-		uint           color = i << 3;
-		uint           m = color >> 8;
-		uint           j = color & 0xff;
-		unsigned short index1 = i;
-
-		r1 = (( m >> ( 8 - 3 )) << 2 ) & MASK( 5 );
-		g1 = (( m >> ( 8 - 3 - 3 )) << 3 ) & MASK( 6 );
-		b1 = (( m >> ( 8 - 3 - 3 - 2 )) << 3 ) & MASK( 5 );
-		r1 |= MOVE_BIT( j, 5, 1 ) | MOVE_BIT( j, 2, 0 );
-		g1 |= MOVE_BIT( j, 7, 2 ) | MOVE_BIT( j, 4, 1 ) | MOVE_BIT( j, 1, 0 );
-		b1 |= MOVE_BIT( j, 6, 2 ) | MOVE_BIT( j, 3, 1 ) | MOVE_BIT( j, 0, 0 );
-
-
-		for( j = 0; j < 32; j++ )
-		{
-			unsigned int index2 = j << 13;
-			unsigned int major, minor;
-			r = r1 * j / 32;
-			g = g1 * j / 32;
-			b = b1 * j / 32;
-			major = ((( r >> 2 ) & MASK( 3 )) << 5 ) | (((( g >> 3 ) & MASK( 3 )) << 2 )) | ((( b >> 3 ) & MASK( 2 )));
-
-			// save minor GBRGBRGB
-			minor = MOVE_BIT( r, 1, 5 ) | MOVE_BIT( r, 0, 2 ) | MOVE_BIT( g, 2, 7 ) | MOVE_BIT( g, 1, 4 ) | MOVE_BIT( g, 0, 1 ) | MOVE_BIT( b, 2, 6 ) | MOVE_BIT( b, 1, 3 ) | MOVE_BIT( b, 0, 0 );
-
-			vid.colormap[index2 | index1] = major << 8 | ( minor & 0xFF );
-		}
+		vid.encode5[i] = SW_Encode( i / 255.0, 31 );
+		vid.encode6[i] = SW_Encode( i / 255.0, 63 );
 	}
 
-	for( unsigned int i = 0; i < 1024; i++ )
+	for( int light = 0; light < 32; light++ )
 	{
-		unsigned int   r, g, b;
-		uint           color = i << 6 | BIT( 5 ) | BIT( 4 ) | BIT( 3 );
-		uint           m = color >> 8;
-		uint           j = color & 0xff;
-		unsigned short index1 = i;
+		for( int i = 0; i < 32; i++ )
+			lit5[light][i] = SW_Encode( SW_Decode( i, 31 ) * light / 31.0, 31 );
+		for( int i = 0; i < 64; i++ )
+			lit6[light][i] = SW_Encode( SW_Decode( i, 63 ) * light / 31.0, 63 );
+	}
 
-		r1 = (( m >> ( 8 - 3 )) << 2 ) & MASK( 5 );
-		g1 = (( m >> ( 8 - 3 - 3 )) << 3 ) & MASK( 6 );
-		b1 = (( m >> ( 8 - 3 - 3 - 2 )) << 3 ) & MASK( 5 );
-		r1 |= MOVE_BIT( j, 5, 1 ) | MOVE_BIT( j, 2, 0 );
-		g1 |= MOVE_BIT( j, 7, 2 ) | MOVE_BIT( j, 4, 1 ) | MOVE_BIT( j, 1, 0 );
-		b1 |= MOVE_BIT( j, 6, 2 ) | MOVE_BIT( j, 3, 1 ) | MOVE_BIT( j, 0, 0 );
-
-
-		FOR_EACH_COLOR( 2 )
+	for( uint light = 0; light < 32; light++ )
+	{
+		for( uint i = 0; i < 65536; i++ )
 		{
-			unsigned int index2 = ( r2 << ( 2 + 3 ) | g2 << 2 | b2 ) << 10;
-			unsigned int k;
-			for( k = 0; k < 3; k++ )
-			{
-				unsigned int major, minor;
-				unsigned int a = k + 2;
+			pixel_t p = lit5[light][i >> 11] << 11 | lit6[light][i >> 5 & 63] << 5 | lit5[light][i & 31];
 
-
-				r = r1 * ( 7 - a ) / 7 + ( r2 << 2 | BIT( 2 )) * a / 7;
-				g = g1 * ( 7 - a ) / 7 + ( g2 << 3 | MASK( 2 )) * a / 7;
-				b = b1 * ( 7 - a ) / 7 + ( b2 << 3 | MASK( 2 )) * a / 7;
-				if( r > MASK( 5 ))
-					r = MASK( 5 );
-				if( g > MASK( 6 ))
-					g = MASK( 6 );
-				if( b > MASK( 5 ))
-					b = MASK( 5 );
-
-				major = ((( r >> 2 ) & MASK( 3 )) << 5 ) | (((( g >> 3 ) & MASK( 3 )) << 2 )) | ((( b >> 3 ) & MASK( 2 )));
-
-				// save minor GBRGBRGB
-				minor = MOVE_BIT( r, 1, 5 ) | MOVE_BIT( r, 0, 2 ) | MOVE_BIT( g, 2, 7 ) | MOVE_BIT( g, 1, 4 ) | MOVE_BIT( g, 0, 1 ) | MOVE_BIT( b, 2, 6 ) | MOVE_BIT( b, 1, 3 ) | MOVE_BIT( b, 0, 0 );
-				minor = minor & ~0x3f;
-
-				vid.alphamap[k << 18 | index2 | index1] = major << 8 | ( minor & 0xFF );
-			}
+			if( p == TRANSPARENT_COLOR ) // that one means "nothing here"
+				p ^= 1;
+			vid.colormap[light << 16 | i] = p;
 		}
 	}
 }
@@ -514,7 +408,7 @@ static qboolean R_AllocScreen( void );
 
 qboolean R_InitBlit( qboolean glblit )
 {
-	R_BuildBlendMaps();
+	R_InitColors();
 
 	if( glblit && swblit.gl1 )
 	{
@@ -564,14 +458,15 @@ static qboolean R_AllocScreen( void )
 				   &swblit.rmask, &swblit.gmask, &swblit.bmask ))
 		return false;
 
-	// no colour masks: the platform wants the frame in our own encoding
-	// (the 565 table is still for screenshots)
+	// no colour masks: the platform takes our own pixels as they are
+	// (the table is still for screenshots)
 	swblit.raw = !swblit.rmask && !swblit.gmask && !swblit.bmask;
 	if( swblit.raw )
 	{
-		swblit.rmask = MASK( 5 ) << ( 6 + 5 );
-		swblit.gmask = MASK( 6 ) << 5;
-		swblit.bmask = MASK( 5 );
+		swblit.bpp = 4;
+		swblit.rmask = 0xff0000;
+		swblit.gmask = 0x00ff00;
+		swblit.bmask = 0x0000ff;
 	}
 
 	R_BuildScreenMap();

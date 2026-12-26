@@ -776,7 +776,7 @@ void R_PolysetDrawSpansBlended( spanpackage_t *pspanpackage )
 					if( alpha == 7 )
 						*lpdest = temp;
 					else if( alpha )
-						*lpdest = BLEND_ALPHA( alpha, temp, *lpdest ); // vid.alphamap[temp+ *lpdest*256];
+						*lpdest = BLEND_ALPHA( alpha, temp, *lpdest );
 				}
 				lpdest++;
 				lzi += r_zistepx;
@@ -1068,7 +1068,7 @@ void R_PolysetDrawSpansTextureBlended( spanpackage_t *pspanpackage )
 					if( alpha == 7 )
 						*lpdest = temp;
 					else if( alpha )
-						*lpdest = BLEND_ALPHA( alpha, temp, *lpdest ); // vid.alphamap[temp+ *lpdest*256];
+						*lpdest = BLEND_ALPHA( alpha, temp, *lpdest );
 				}
 				lpdest++;
 				lzi += r_zistepx;
@@ -1147,7 +1147,7 @@ void R_PolysetDrawSpans8_33( spanpackage_t *pspanpackage )
 						if( alpha == 7 )
 							*lpdest = temp;
 						else if( alpha )
-							*lpdest = BLEND_ALPHA( alpha, temp, *lpdest ); // vid.alphamap[temp+ *lpdest*256];
+							*lpdest = BLEND_ALPHA( alpha, temp, *lpdest );
 					}
 				}
 				lpdest++;
@@ -1231,7 +1231,7 @@ void R_PolysetFillSpans8( spanpackage_t *pspanpackage )
 					pixel_t src = *lptex;
 					if( src != TRANSPARENT_COLOR )
 					{
-						*lpdest = vid.colormap[( src >> 3 ) | (( llight & 0x1F00 ) << 5 )] | ( src & 7 );
+						*lpdest = PIXEL_LIT( src, llight );
 						*lpz = lzi >> 16;
 					}
 				}

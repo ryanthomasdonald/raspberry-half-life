@@ -18,6 +18,7 @@ GNU General Public License for more details.
 #include "client.h"
 #include "vid_common.h"
 #include "rpi.h"
+#include "sw_encoding.h"
 #include "hw/video.h"
 #include "hw/stats.h"
 
@@ -25,11 +26,10 @@ GNU General Public License for more details.
 The display always stays in its own native mode; a video mode here is only the
 size of the game's frame, which the scaler fits to the screen.
 
-The renderer keeps its pixels in a 16-bit encoding of its own (RGB332 in the
-high byte, the low bits interleaved in the other one, which its blending tables
-rely on). It hands them over as they are (SW_CreateBuffer returns no colour
-masks: see R_BlitScreen in ref/soft), and the scaler turns them into screen
-colours, on all cores, while it scales.
+The renderer keeps its pixels in a 16-bit encoding of its own (sw_encoding.h) and
+hands them over as they are (SW_CreateBuffer returns no colour masks: see
+R_BlitScreen in ref/soft). The scaler turns them into screen colours, on all
+cores, while it scales.
 */
 
 static vidmode_t vidmodes[] =
@@ -60,6 +60,7 @@ static struct
 	uint16_t *frame;
 	uint32_t *colours; // renderer pixel -> XRGB8888
 	int      vsync;
+	int      shown; // frames so far
 	vidmode_t *modes[ARRAYSIZE( vidmodes )]; // those that fit on this screen
 	int      num_modes;
 } vid_rpi;
@@ -67,16 +68,7 @@ static struct
 static void VID_BuildColours( void )
 {
 	for( int i = 0; i < 65536; i++ )
-	{
-		const int m = i >> 8, j = i & 255;
-#define BITAT( x, from, to ) (((( x ) >> ( from )) & 1 ) << ( to ))
-		// as R_BuildScreenMap in ref/soft/r_glblit.c
-		const int r = (( m >> 5 ) & 7 ) << 2 | BITAT( j, 5, 1 ) | BITAT( j, 2, 0 );
-		const int g = (( m >> 2 ) & 7 ) << 3 | BITAT( j, 7, 2 ) | BITAT( j, 4, 1 ) | BITAT( j, 1, 0 );
-		const int b = ( m & 3 ) << 3 | BITAT( j, 6, 2 ) | BITAT( j, 3, 1 ) | BITAT( j, 0, 0 );
-#undef BITAT
-		vid_rpi.colours[i] = 0xff000000u | ( r * 255 + 15 ) / 31 << 16 | ( g * 255 + 31 ) / 63 << 8 | ( b * 255 + 15 ) / 31;
-	}
+		vid_rpi.colours[i] = SW_PixelToXRGB( i );
 }
 
 // the display's lines at the foot of the verbose stats panel
@@ -291,6 +283,41 @@ void SW_UnlockBuffer( void )
 
 	rv_present16( vid_rpi.frame );
 	rst_frame();
+	vid_rpi.shown++;
+}
+
+/*
+==============
+RPi_TestCommands
+
+For tests: RHL_TEST_COMMANDS="300:save a;420:map c1a1" runs console commands at
+the given frames, counted as they are shown
+==============
+*/
+static void RPi_TestCommands( void )
+{
+	static const char *next;
+	static qboolean started;
+	const int frame = vid_rpi.shown;
+
+	if( !started )
+		next = getenv( "RHL_TEST_COMMANDS" );
+	started = true;
+
+	while( next && *next && Q_atoi( next ) <= frame )
+	{
+		const char *cmd = Q_strchr( next, ':' ), *end;
+		char buf[256];
+
+		if( !cmd )
+			break;
+		cmd++;
+		end = Q_strchr( cmd, ';' );
+		Q_strncpy( buf, cmd, end ? Q_min( sizeof( buf ), end - cmd + 1 ) : sizeof( buf ));
+		Con_Printf( "frame %d: %s\n", frame, buf );
+		Cbuf_AddTextf( "%s\n", buf );
+		next = end ? end + 1 : NULL;
+	}
 }
 
 /*
@@ -304,6 +331,8 @@ vertical blank and is shown at the next one
 */
 void RPi_BeginFrame( void )
 {
+	RPi_TestCommands();
+
 	if( vid_rpi.up )
 		rv_wait_ready();
 }

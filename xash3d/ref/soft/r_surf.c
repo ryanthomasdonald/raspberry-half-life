@@ -64,6 +64,12 @@ static surfcache_t *sc_base;
 
 
 static void R_BuildLightMap( void );
+
+// light levels in a surface: the interpolation rounds down, up to 16 a direction,
+// and must not go below zero; the dithering adds up to 240, and must not go above
+// 31.99 levels
+#define LM_LIGHT_MAX ( 31 * 256 )
+#define LM_LIGHT_MIN 32
 /*
 ===============
 R_AddDynamicLights
@@ -184,7 +190,8 @@ static void R_BuildLightMap( void )
 	{
 		smax = ( info->lightextents[0] * 3 / sample_size ) + 1;
 		size = smax * tmax;
-		memset( blocklights, 0xff, sizeof( uint ) * size );
+		for( int i = 0; i < size; i++ )
+			blocklights[i] = LM_LIGHT_MAX;
 		return;
 	}
 
@@ -208,23 +215,13 @@ static void R_BuildLightMap( void )
 	if( surf->dlightframe == tr.framecount )
 		R_AddDynamicLights( surf );
 
-	// bound, invert, and shift
+	// the average of the three colours through the light gamma, to 0..31 with 8
+	// bits of fraction
 	for( int i = 0; i < size; i++ )
 	{
-		int t;
-		if( blocklights[i] < 65280 )
-			t = LightToTexGamma( blocklights[i] >> 6 ) << 6;
-		else
-			t = (int)blocklights[i];
+		const uint light = LightToTexGamma( Q_min( blocklights[i] / 3 >> 6, 1023 ));
 
-		t = bound( 0, t, 65535 * 3 );
-		t = t / 2048 / 3; // (255*256 - t) >> (8 - VID_CBITS);
-
-		// if (t < (1 << 6))
-		// t = (1 << 6);
-		t = t << 8;
-
-		blocklights[i] = t;
+		blocklights[i] = Q_max( light * LM_LIGHT_MAX / 1023, LM_LIGHT_MIN );
 	}
 }
 
@@ -431,7 +428,16 @@ void R_DrawSurface( void )
 
 // =============================================================================
 
-#define BLEND_LM( pix, light ) vid.colormap[( pix >> 3 ) | (( light & 0x1f00 ) << 5 )] | ( pix & 7 );
+// 32 light levels alone show as steps on a dark wall: an ordered pattern, fixed to
+// the texture, mixes the two nearest ones (light is 0..31 with 8 bits of fraction)
+static const uint lm_dither[4][4] =
+{
+	{   0, 128,  32, 160 },
+	{ 192,  64, 224,  96 },
+	{  48, 176,  16, 144 },
+	{ 240, 112, 208,  80 },
+};
+#define BLEND_LM( pix, light ) PIXEL_LIT( pix, ( light ) + lm_dither[i & 3][b & 3] )
 
 /*
 ================
@@ -687,7 +693,7 @@ void R_DrawSurfaceBlock8_mip2( void )
 			for( b = 3; b >= 0; b-- )
 			{
 				pix = psource[b];
-				prowdest[b] = BLEND_LM( pix, light );;
+				prowdest[b] = BLEND_LM( pix, light );
 				// ((unsigned char *)vid.colormap)
 				// [(light & 0xFF00) + pix];
 				light += lightstep;
@@ -739,7 +745,7 @@ void R_DrawSurfaceBlock8_mip3( void )
 			for( b = 1; b >= 0; b-- )
 			{
 				pix = psource[b];
-				prowdest[b] = BLEND_LM( pix, light );;
+				prowdest[b] = BLEND_LM( pix, light );
 				// ((unsigned char *)vid.colormap)
 				// [(light & 0xFF00) + pix];
 				light += lightstep;
@@ -1019,8 +1025,8 @@ static void R_DrawSurfaceDecals( void )
 
 					if( transparent )
 					{
-						alpha &= src >> ( 16 - 3 );
-						src = src << 3;
+						alpha = src >> 13;
+						src = PIXEL_UNPACK_ALPHA( src );
 					}
 
 					if( alpha <= 0 )

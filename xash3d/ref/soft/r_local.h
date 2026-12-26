@@ -92,18 +92,11 @@ typedef struct vrect_s
 typedef struct
 {
 	pixel_t      *buffer;                           // invisible buffer
-	pixel_t      colormap[32 * 8192];               // 8192 * light levels
-	// pixel_t                 *alphamap;              // 256 * 256 translucency map
-#ifdef SEPARATE_BLIT
-	pixel_t      screen_minor[256];
-	pixel_t      screen_major[256];
-#else
-	pixel_t      screen[256 * 256];
+	pixel_t      colormap[32 * 65536];              // a pixel at each light level
+	pixel_t      screen[256 * 256];                 // pixel -> the screen's own (16 and 32 bits)
 	unsigned int screen32[256 * 256];
-#endif
-	byte         addmap[256 * 256];
-	byte         modmap[256 * 256];
-	pixel_t      alphamap[3 * 1024 * 256];
+	byte         encode5[256];                      // shown value (0..255) -> a channel's bits
+	byte         encode6[256];
 	pixel_t      color;
 	qboolean     is2d;
 	float        offset2d[2];
@@ -1064,10 +1057,60 @@ int CL_FxBlend( cl_entity_t *e );
 
 void R_SetUpWorldTransform( void );
 
-#define BLEND_ALPHA_LOW( alpha, src, screen ) ( vid.alphamap[(( alpha ) << 18 ) | ((( src ) & 0xff00 ) << 2 ) | (( screen ) >> 6 )] | (( screen ) & 0x3f ))
-#define BLEND_ALPHA( alpha, src, dst )        ( alpha ) > 3 ? BLEND_ALPHA_LOW( 7 - 1 - ( alpha ), ( dst ), ( src )) : BLEND_ALPHA_LOW(( alpha ) - 1, ( src ), ( dst ))
-#define BLEND_ADD( src, screen )              vid.addmap[(( src ) & 0xff00 ) | (( screen ) >> 8 )] << 8 | (( screen ) & 0xff ) | ((( src ) & 0xff ) >> 0 );
-#define BLEND_COLOR( src, color )             vid.modmap[(( src ) & 0xff00 ) | (( color ) >> 8 )] << 8 | (( src ) & ( color ) & 0xff ) | ((( src ) & 0xff ) >> 3 );
+// blending of pixels (565 on a curve: see common/sw_encoding.h)
+#define PIXEL_SPREAD( p ) ((( p ) | (uint)( p ) << 16 ) & 0x07E0F81F ) // green in the high half: room for a multiplication
+#define PIXEL_LIT( p, light ) vid.colormap[(( light ) & 0x1f00 ) << 8 | ( p )]
+
+// alpha: 0..7
+static inline pixel_t BLEND_ALPHA( uint alpha, pixel_t src, pixel_t dst )
+{
+	const uint a = ( alpha * 32 + 3 ) / 7;
+	const uint x = (( PIXEL_SPREAD( src ) * a + PIXEL_SPREAD( dst ) * ( 32 - a ) + 0x02008010 ) >> 5 ) & 0x07E0F81F;
+
+	return x | x >> 16;
+}
+
+// light on light. The sum is taken on the curve, where a plain one would be too bright
+static inline pixel_t BLEND_ADD( pixel_t src, pixel_t dst )
+{
+	const uint r1 = src >> 11, g1 = src >> 5 & 63, b1 = src & 31;
+	const uint r2 = dst >> 11, g2 = dst >> 5 & 63, b2 = dst & 31;
+	const uint r = r1 + r2 - ( r1 * r2 >> 6 );
+	const uint g = g1 + g2 - ( g1 * g2 >> 7 );
+	const uint b = b1 + b2 - ( b1 * b2 >> 6 );
+
+	return Q_min( r, 31 ) << 11 | Q_min( g, 63 ) << 5 | Q_min( b, 31 );
+}
+
+static inline pixel_t BLEND_COLOR( pixel_t src, pixel_t color )
+{
+	const uint r = (( src >> 11 ) * ( color >> 11 ) * 33 + 512 ) >> 10; // * 33 / 1024: / 31
+	const uint g = (( src >> 5 & 63 ) * ( color >> 5 & 63 ) * 65 + 2048 ) >> 12; // / 63
+	const uint b = (( src & 31 ) * ( color & 31 ) * 33 + 512 ) >> 10;
+
+	return r << 11 | g << 5 | b;
+}
+
+// pictures with an alpha channel: 3 bits of it, then 4-5-4 of colour
+static inline pixel_t PIXEL_PACK_ALPHA( pixel_t p, uint alpha )
+{
+	return alpha << 13 | ( p >> 12 ) << 9 | ( p >> 6 & 31 ) << 4 | ( p >> 1 & 15 );
+}
+
+static inline pixel_t PIXEL_UNPACK_ALPHA( pixel_t p )
+{
+	const uint r = p >> 9 & 15, g = p >> 4 & 31, b = p & 15;
+
+	return ( r << 1 | r >> 3 ) << 11 | ( g << 1 | g >> 4 ) << 5 | ( b << 1 | b >> 3 );
+}
+
+// 0..255 a channel, as shown
+static inline pixel_t PIXEL_RGB( uint r, uint g, uint b )
+{
+	return vid.encode5[r] << 11 | vid.encode6[g] << 5 | vid.encode5[b];
+}
+
+void R_InitColors( void );
 
 #define LM_SAMPLE_SIZE_AUTO( surf ) ( tr.sample_size == -1 ? gEngfuncs.Mod_SampleSizeForFace( surf ) : tr.sample_size )
 

@@ -229,6 +229,8 @@ static qboolean GL_UploadTexture( image_t *tex, rgbdata_t *pic )
 	byte     *data;
 	qboolean normalMap = false;
 
+	R_InitColors();
+
 	tex->fogParams[0] = pic->fogParams[0];
 	tex->fogParams[1] = pic->fogParams[1];
 	tex->fogParams[2] = pic->fogParams[2];
@@ -266,23 +268,15 @@ static qboolean GL_UploadTexture( image_t *tex, rgbdata_t *pic )
 
 		for( uint i = 0; i < height * width; i++ )
 		{
-			unsigned int r, g, b, major, minor;
-			// seems to look better
-			r = data[i * 4 + 0] * BIT( 5 ) / 256;
-			g = data[i * 4 + 1] * BIT( 6 ) / 256;
-			b = data[i * 4 + 2] * BIT( 5 ) / 256;
+			pixel_t p = PIXEL_RGB( data[i * 4 + 0], data[i * 4 + 1], data[i * 4 + 2] );
 
-			// 565 to 332
-			major = ((( r >> 2 ) & MASK( 3 )) << 5 ) | (((( g >> 3 ) & MASK( 3 )) << 2 )) | ((( b >> 3 ) & MASK( 2 )));
+			if( p == TRANSPARENT_COLOR ) // that one means "nothing here"
+				p ^= 1;
 
-			// save minor GBRGBRGB
-			minor = MOVE_BIT( r, 1, 5 ) | MOVE_BIT( r, 0, 2 ) | MOVE_BIT( g, 2, 7 ) | MOVE_BIT( g, 1, 4 ) | MOVE_BIT( g, 0, 1 ) | MOVE_BIT( b, 2, 6 ) | MOVE_BIT( b, 1, 3 ) | MOVE_BIT( b, 0, 0 );
-
-			tex->pixels[j][i] = major << 8 | ( minor & 0xFF );
+			tex->pixels[j][i] = p;
 			if( j == 0 && tex->alpha_pixels )
 			{
-				unsigned int alpha = ( data[i * 4 + 3] * 8 / 256 ) << ( 16 - 3 );
-				tex->alpha_pixels[i] = ( tex->pixels[j][i] >> 3 ) | alpha;
+				tex->alpha_pixels[i] = PIXEL_PACK_ALPHA( p, ( data[i * 4 + 3] * 7 + 127 ) / 255 );
 				if( !sw_noalphabrushes.value && data[i * 4 + 3] < 128 && FBitSet( pic->flags, IMAGE_ONEBIT_ALPHA ))
 					tex->pixels[j][i] = TRANSPARENT_COLOR;         // 0000 0011 0100 1001;
 			}
