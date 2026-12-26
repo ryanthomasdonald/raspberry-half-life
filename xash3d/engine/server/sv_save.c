@@ -647,14 +647,18 @@ static void DirectoryCopy( const char *pPath, file_t *pFile )
 	{
 		char	szName[MAX_OSPATH];
 		file_t	*pCopy = FS_Open( t->filenames[i], "rb", true );
-		int	fileSize = FS_FileLength( pCopy );
+		int	fileSize = pCopy ? FS_FileLength( pCopy ) : 0; // listed, but can't be opened: an empty one keeps the count right
 
 		memset( szName, 0, sizeof( szName )); // clearing the string to prevent garbage in output file
 		Q_strncpy( szName, COM_FileWithoutPath( t->filenames[i] ), sizeof( szName ));
 		FS_Write( pFile, szName, MAX_OSPATH );
 		FS_Write( pFile, &fileSize, sizeof( int ));
-		FS_FileCopy( pFile, pCopy, fileSize );
-		FS_Close( pCopy );
+		if( pCopy )
+		{
+			FS_FileCopy( pFile, pCopy, fileSize );
+			FS_Close( pCopy );
+		}
+		else Con_Printf( S_ERROR "%s: can't open %s\n", __func__, t->filenames[i] );
 	}
 	Mem_Free( t );
 }

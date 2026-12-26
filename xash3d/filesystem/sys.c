@@ -185,6 +185,14 @@ void listdirectory( stringlist_t *list, const char *path, qboolean dirs_only )
 	struct dirent *entry;
 	while(( entry = readdir( dir )))
 	{
+#if XASH_RPI
+		// a Mac leaves a "._name" beside every file it copies to the card (and
+		// .DS_Store files). They look like maps, wads and saves, and the engine
+		// won't open a name that starts with a dot: never see them
+		if( !strncmp( entry->d_name, "._", 2 ) || !strcmp( entry->d_name, ".DS_Store" ))
+			continue;
+#endif // XASH_RPI
+
 #if HAVE_DIRENT_D_TYPE
 		if( dirs_only && entry->d_type != DT_DIR && entry->d_type != DT_LNK && entry->d_type != DT_UNKNOWN )
 			continue;

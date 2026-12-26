@@ -114,6 +114,7 @@ static void Sys_Crash( int signal, siginfo_t *si, void *context )
 	IN_SetMouseGrab( false );
 #endif
 	host.status = HOST_CRASHED;
+	error_on_exit = 1; // tell whoever started us (the launcher then keeps the log)
 
 #if !XASH_SAILFISH // on Sailfish the launcher shows the crash report on next start instead, it can't be started from here
 	// put MessageBox as Sys_Error
