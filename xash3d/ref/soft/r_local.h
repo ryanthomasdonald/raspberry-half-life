@@ -1123,6 +1123,7 @@ static inline pixel_t PIXEL_RGB( uint r, uint g, uint b )
 }
 
 void R_InitColors( void );
+void R_InitLightDither( void );
 
 #define LM_SAMPLE_SIZE_AUTO( surf ) ( tr.sample_size == -1 ? gEngfuncs.Mod_SampleSizeForFace( surf ) : tr.sample_size )
 

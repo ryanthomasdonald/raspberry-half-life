@@ -148,10 +148,25 @@ done
 
 cpu_governor "${RHL_CPU_GOVERNOR:-performance}"
 blank
-cd /usr/lib/rhl || exit 1
+# A test image takes a newer engine from the card, if there is one: the files of
+# a build in the "engine" folder of the HALFLIFE drive, instead of a new image.
+# (Copied to RAM: the card's drive can then be made writable for saves. Not in a
+# release image.)
+ENGINE=/usr/lib/rhl
+if [ ! -e /etc/rhl-release ] && [ -r /boot/engine/libxash.so ]; then
+	rm -rf /tmp/engine
+	mkdir -p /tmp/engine
+	if cp $ENGINE/* /tmp/engine/ && cp /boot/engine/*.so /tmp/engine/; then
+		ENGINE=/tmp/engine
+		[ -r /boot/engine/xash3d ] && cp /boot/engine/xash3d /tmp/engine/
+		chmod 755 /tmp/engine/*
+		echo "rhl-launch: engine from the card: $(cat /boot/engine/version.txt 2>/dev/null)" >> /tmp/rhl-boot.log
+	fi
+fi
+cd $ENGINE || exit 1
 # shellcheck disable=SC2086 # RHL_ARGS is deliberately word-split
 XASH3D_BASEDIR="$GAME_DIR" XASH3D_RODIR=/usr/share/rhl \
-	LD_LIBRARY_PATH=/usr/lib/rhl ./xash3d -ref soft $RHL_ARGS \
+	LD_LIBRARY_PATH=$ENGINE ./xash3d -ref soft $RHL_ARGS \
 	> /tmp/rhl.log 2>&1
 status=$?
 boot_rw ro	# (in case the engine died mid-write)

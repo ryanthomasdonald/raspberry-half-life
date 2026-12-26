@@ -717,6 +717,24 @@ static int D_MipLevelForScale( float scale )
 
 /*
 ==============
+D_MipAdjust
+
+How large a texel is, in world units: 1 for a texture at its own size, 4 for one that
+is stretched four times. (Quake kept it in texinfo->mipadjust. Without it a stretched
+texture was drawn from a copy four times too small: the round door of the tram ride)
+==============
+*/
+static float D_MipAdjust( const mtexinfo_t *tex )
+{
+	const float s = DotProduct( tex->vecs[0], tex->vecs[0] );
+	const float t = DotProduct( tex->vecs[1], tex->vecs[1] );
+	const float texels = Q_min( s, t ); // a unit, squared: of the more stretched direction
+
+	return texels > 0.0f ? 1.0f / sqrtf( texels ) : 1.0f;
+}
+
+/*
+==============
 D_FlatFillSurface
 
 Simple single color fill with no texture mapping
@@ -1040,7 +1058,7 @@ static void D_SolidSurf( surf_t *s )
 	if( pface->flags & SURF_CONVEYOR )
 		miplevel = 1;
 	else
-		miplevel = D_MipLevelForScale( s->nearzi * scale_for_mip );
+		miplevel = D_MipLevelForScale( s->nearzi * scale_for_mip * D_MipAdjust( pface->texinfo ));
 	while( 1 << miplevel > gEngfuncs.Mod_SampleSizeForFace( pface ))
 		miplevel--;
 

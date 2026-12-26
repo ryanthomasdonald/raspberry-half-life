@@ -428,16 +428,32 @@ void R_DrawSurface( void )
 
 // =============================================================================
 
-// 32 light levels alone show as steps on a dark wall: an ordered pattern, fixed to
-// the texture, mixes the two nearest ones (light is 0..31 with 8 bits of fraction)
-static const uint lm_dither[4][4] =
+// 32 light levels alone show as steps on a dark wall, where the next one can be twice as
+// bright: an ordered pattern, fixed to the texture, mixes the two nearest ones. In good
+// light the steps can't be seen but the pattern can: from level 6 to 12 it fades out, to
+// plain rounding (light is 0..31 with 8 bits of fraction)
+#define LM_DITHERS 7
+static uint lm_dithers[LM_DITHERS][4][4];
+
+void R_InitLightDither( void )
 {
-	{   0, 128,  32, 160 },
-	{ 192,  64, 224,  96 },
-	{  48, 176,  16, 144 },
-	{ 240, 112, 208,  80 },
-};
-#define BLEND_LM( pix, light ) PIXEL_LIT( pix, ( light ) + lm_dither[i & 3][b & 3] )
+	static const byte bayer[4][4] =
+	{
+		{   0, 128,  32, 160 },
+		{ 192,  64, 224,  96 },
+		{  48, 176,  16, 144 },
+		{ 240, 112, 208,  80 },
+	};
+
+	for( int d = 0; d < LM_DITHERS; d++ )
+	{
+		for( int i = 0; i < 16; i++ )
+			lm_dithers[d][i >> 2][i & 3] = 120 + ( bayer[i >> 2][i & 3] - 120 ) * ( LM_DITHERS - 1 - d ) / ( LM_DITHERS - 1 );
+	}
+}
+
+#define LM_DITHER( l, r ) lm_dithers[bound( 6, (int)( Q_max( l, r ) >> 8 ), 12 ) - 6]
+#define BLEND_LM( pix, light ) PIXEL_LIT( pix, ( light ) + dither[i & 3][b & 3] )
 
 /*
 ================
@@ -465,6 +481,7 @@ void R_DrawSurfaceBlock8_World( void )
 		lightpos += r_lightwidth / worldlux_s;
 		lightleftstep = ( r_lightptr[( lightpos / r_lightwidth ) * r_lightwidth] - lightleft ) >> ( 4 - r_drawsurf.surfmip );
 		lightrightstep = ( r_lightptr[( lightpos / r_lightwidth ) * r_lightwidth + 1] - lightright ) >> ( 4 - r_drawsurf.surfmip );
+		const uint ( *const dither )[4] = LM_DITHER( lightleft, lightright );
 
 		for( i = 0; i < blocksize; i++ )
 		{
@@ -520,6 +537,7 @@ void R_DrawSurfaceBlock8_Generic( void )
 		r_lightptr += r_lightwidth;
 		lightleftstep = ( r_lightptr[0] - lightleft ) >> ( 4 - r_drawsurf.surfmip );
 		lightrightstep = ( r_lightptr[1] - lightright ) >> ( 4 - r_drawsurf.surfmip );
+		const uint ( *const dither )[4] = LM_DITHER( lightleft, lightright );
 
 		for( i = 0; i < blocksize; i++ )
 		{
@@ -574,6 +592,7 @@ void R_DrawSurfaceBlock8_mip0( void )
 		r_lightptr += r_lightwidth;
 		lightleftstep = ( r_lightptr[0] - lightleft ) >> 4;
 		lightrightstep = ( r_lightptr[1] - lightright ) >> 4;
+		const uint ( *const dither )[4] = LM_DITHER( lightleft, lightright );
 
 		for( i = 0; i < 16; i++ )
 		{
@@ -630,6 +649,7 @@ void R_DrawSurfaceBlock8_mip1( void )
 		r_lightptr += r_lightwidth;
 		lightleftstep = ( r_lightptr[0] - lightleft ) >> 3;
 		lightrightstep = ( r_lightptr[1] - lightright ) >> 3;
+		const uint ( *const dither )[4] = LM_DITHER( lightleft, lightright );
 
 		for( i = 0; i < 8; i++ )
 		{
@@ -682,6 +702,7 @@ void R_DrawSurfaceBlock8_mip2( void )
 		r_lightptr += r_lightwidth;
 		lightleftstep = ( r_lightptr[0] - lightleft ) >> 2;
 		lightrightstep = ( r_lightptr[1] - lightright ) >> 2;
+		const uint ( *const dither )[4] = LM_DITHER( lightleft, lightright );
 
 		for( i = 0; i < 4; i++ )
 		{
@@ -734,6 +755,7 @@ void R_DrawSurfaceBlock8_mip3( void )
 		r_lightptr += r_lightwidth;
 		lightleftstep = ( r_lightptr[0] - lightleft ) >> 1;
 		lightrightstep = ( r_lightptr[1] - lightright ) >> 1;
+		const uint ( *const dither )[4] = LM_DITHER( lightleft, lightright );
 
 		for( i = 0; i < 2; i++ )
 		{
@@ -856,7 +878,7 @@ static surfcache_t     *D_SCAlloc( int width, int size )
 		gEngfuncs.Host_Error( "%s: bad cache size %d\n", __func__, size );
 
 	size = offsetof( surfcache_t, data ) + size;
-	size = ( size + 3 ) & ~3;
+	size = ( size + 15 ) & ~15;
 	if( size > sc_size )
 		gEngfuncs.Host_Error( "%s: %i > cache size of %i", __func__, size, sc_size );
 

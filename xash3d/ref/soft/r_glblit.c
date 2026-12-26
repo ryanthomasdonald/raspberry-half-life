@@ -377,6 +377,8 @@ void R_InitColors( void )
 		return;
 	done = true;
 
+	R_InitLightDither();
+
 	for( int i = 0; i < 256; i++ )
 	{
 		vid.encode5[i] = SW_Encode( i / 255.0, 31 );

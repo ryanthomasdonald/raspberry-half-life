@@ -6,9 +6,9 @@ they are, and the traps already found. The user-facing overview is in
 
 ## Where things stand
 
-The Pi 4 port runs on a PC build of the same code. The first image booted on a
-Pi 4 but found no display (see the first trap below); the second fixes that and
-is **waiting for its test**. Then the Pi 5 (Raspberry DOOM's pi5 defconfig and
+**It runs on a Pi 4** (test2, 2026-12-26): 60 FPS some of the time at 800x600,
+with one core drawing (RENDER 10.3 ms, SCALE 3.4 ms at the tram's round door).
+test3 draws on all four and fixes the crash on the first autosave. Then the Pi 5 (Raspberry DOOM's pi5 defconfig and
 board files), and Opposing Force and Blue Shift.
 
 ### On the first Pi boot, check
@@ -46,6 +46,16 @@ board files), and Opposing Force and Blue Shift.
   every pixel's colour anyway, so the encoding is free to choose: more steps
   in the dark. Everything that makes or mixes pixels goes through
   `PIXEL_RGB`, `PIXEL_LIT` and the `BLEND_*` functions in `r_local.h`.
+* **The world is drawn on every core** (`ref/soft/r_spans.c`). The edge list
+  leaves each pixel to one surface, so the spans can be drawn in any order: they
+  are queued, and threads take strips of 16 lines. Anything that is about to
+  reuse a lit texture still waiting calls `R_FlushSpans` first. Bit-exact with
+  the old code, for any number of threads (`sw_threads`). Models, sprites,
+  translucent brushes and the HUD are still drawn on the main thread.
+* **Texture size follows how far a texture is stretched** (`D_MipAdjust`):
+  one surface in six is.
+* **Updates without flashing**: a test image takes the engine's files from an
+  `engine` folder on the card (`scripts/engine-update.sh` makes one).
 * **The frame starts right after a vertical blank**: `Platform_RunEvents`
   waits for the screen, then reads the input. With vsync on, the engine
   ignores `fps_max`.
@@ -61,11 +71,24 @@ board files), and Opposing Force and Blue Shift.
 * Screen fades had 8 opacities and 2 bits of blue: black faded through
   purple.
 * SIGTERM only quit the dedicated server properly.
+* The save code didn't check whether it could open what it had listed.
+* A crash exited with status 0.
+* Stretched textures were drawn from copies that were too small.
+* At every connection (each level change), a loop counted from zero up to a random
+  sequence number, up to 134 million.
 
 Worth offering upstream.
 
 ## Traps already hit (don't repeat them)
 
+* **macOS leaves a `._name` beside every file it copies to the card.** They match
+  `*.HL?`, `*.wad`, `*.sav`..., and the engine refuses to open names starting
+  with a dot: the first autosave (stepping out of the tram) crashed. Our
+  `listdirectory` skips them. Test with them: they are on every Mac user's card.
+* **Two test runs must not share a game folder**: the level changes write the
+  same `save/*.HL?` files.
+* **waf refuses a copied build folder** (it prints that it isn't configured, and
+  builds nothing).
 * **Drivers all missing, "no display driver is loaded"** (first Pi boot,
   2026-12-26). Buildroot's `S10mdev` loads the drivers with `find | xargs sort
   -u | modprobe`; BusyBox's `sort` prints nothing if a file is gone, and the
@@ -101,8 +124,8 @@ Worth offering upstream.
 
 ## Next
 
-* Measure on the Pi 4, then optimise the renderer (it runs on one core; the
-  scaler uses the others).
+* Measure test3 on the Pi 4. Then models and sprites on other cores (a fight's
+  biggest remaining cost).
 * Coloured lighting.
 * Sound: about 0.4% of samples clip in busy scenes; the mix has no headroom.
 * Pi 5 image. Opposing Force and Blue Shift (their game code is on other

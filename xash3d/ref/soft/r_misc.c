@@ -28,7 +28,9 @@ qboolean     d_roverwrapped;
 int          d_minmip;
 float        d_scalemip[NUM_MIPS - 1];
 
-static float basemip[NUM_MIPS - 1] = {1.0, 0.5 * 0.8, 0.25 * 0.8};
+// screen pixels a texel, below which the next smaller copy of a texture is used. (Quake's
+// were 1.0, 0.4 and 0.2, for 320x200: the first one blurs what is still nearly full size)
+static float basemip[NUM_MIPS - 1] = { 0.75, 0.375, 0.1875 };
 
 
 // int	d_vrectx, d_vrecty, d_vrectright_particle, d_vrectbottom_particle;
