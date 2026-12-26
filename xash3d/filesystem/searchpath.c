@@ -848,6 +848,10 @@ searchpath_t *FS_FindFile( const char *name, int *index, char *fixedname, size_t
 {
 	searchpath_t *search;
 
+#if XASH_RPI
+	CG_Settle( name );
+#endif // XASH_RPI
+
 	// search through the path, one element at a time
 	for( search = fs_searchpaths; search; search = search->next )
 	{
@@ -1043,8 +1047,31 @@ search_t *FS_Search( const char *pattern, int caseinsensitive, int search_flags 
 
 	stringlistinit( &resultlist );
 
+	searchpath_t *searchpaths = fs_searchpaths;
+
+#if XASH_RPI
+	if( CG_IsScratchName( pattern ) && CG_ScratchDir( ))
+	{
+		stringlist_t names;
+
+		stringlistinit( &names );
+		listdirectory( &names, CG_ScratchDir(), false );
+		for( int i = 0; i < names.numstrings; i++ )
+		{
+			char name[MAX_SYSPATH];
+
+			Q_snprintf( name, sizeof( name ), "save/%s", names.strings[i] );
+			if( matchpattern( name, pattern, true ))
+				stringlistappend( &resultlist, name );
+		}
+		stringlistfreecontents( &names );
+		searchpaths = NULL; // and not those on the card, of a game long over
+	}
+	else CG_Settle( NULL );
+#endif // XASH_RPI
+
 	// search through the path, one element at a time
-	for( searchpath_t *searchpath = fs_searchpaths; searchpath; searchpath = searchpath->next )
+	for( searchpath_t *searchpath = searchpaths; searchpath; searchpath = searchpath->next )
 	{
 		if( FBitSet( search_flags, FS_SEARCH_GAMEDIRONLY ) && !FBitSet( searchpath->flags, FS_GAMEDIRONLY_SEARCH_FLAGS ))
 			continue;

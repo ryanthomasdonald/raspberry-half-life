@@ -408,22 +408,22 @@ file_t *FS_SysOpen( const char *filepath, const char *mode )
 	}
 
 #if XASH_RPI
-	char *write_temp = NULL, *write_path = NULL;
+	char *write_path = NULL;
 	qboolean write_guard = false;
+	const char *scratch = FBitSet( opt, O_CREAT ) ? CG_ScratchDir() : NULL;
 
-	if( fd < 0 && FBitSet( opt, O_CREAT ))
+	if( fd < 0 && FBitSet( opt, O_CREAT ) && !( scratch && !Q_strncmp( filepath, scratch, Q_strlen( scratch ))))
 	{
-		CG_Begin();
-		write_guard = true;
-
-		if( mode[0] == 'w' && mod == O_WRONLY && CG_Atomic( filepath ))
+		if( mode[0] == 'w' && ( fd = CG_OpenWrite( filepath )) >= 0 )
 		{
-			char temp[MAX_SYSPATH + 16];
-
-			CG_TempName( filepath, temp, sizeof( temp ));
-			write_temp = strdup( temp );
 			write_path = strdup( filepath );
-			filepath = write_temp;
+			memfile = true;
+		}
+		else
+		{
+			CG_Settle( filepath );
+			CG_Begin();
+			write_guard = true;
 		}
 	}
 #endif // XASH_RPI
@@ -443,7 +443,6 @@ file_t *FS_SysOpen( const char *filepath, const char *mode )
 			Con_Printf( S_ERROR "%s: can't open file %s: %s\n", __func__, filepath, strerror( errno ));
 
 #if XASH_RPI
-		free( write_temp );
 		free( write_path );
 		if( write_guard )
 			CG_End();
@@ -453,7 +452,6 @@ file_t *FS_SysOpen( const char *filepath, const char *mode )
 
 	file = (file_t *)Mem_Calloc( fs_mempool, sizeof( *file ));
 #if XASH_RPI
-	file->write_temp = write_temp;
 	file->write_path = write_path;
 	file->write_guard = write_guard;
 #endif // XASH_RPI

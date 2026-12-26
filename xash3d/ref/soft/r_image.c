@@ -96,7 +96,7 @@ GL_CalcTextureSize
 */
 static size_t GL_CalcTextureSize( int width, int height, int depth )
 {
-	return width * height * 2;
+	return width * height * sizeof( pixel_t );
 }
 
 /*
@@ -229,8 +229,6 @@ static qboolean GL_UploadTexture( image_t *tex, rgbdata_t *pic )
 	byte     *data;
 	qboolean normalMap = false;
 
-	R_InitColors();
-
 	tex->fogParams[0] = pic->fogParams[0];
 	tex->fogParams[1] = pic->fogParams[1];
 	tex->fogParams[2] = pic->fogParams[2];
@@ -268,19 +266,16 @@ static qboolean GL_UploadTexture( image_t *tex, rgbdata_t *pic )
 
 		for( uint i = 0; i < height * width; i++ )
 		{
-			pixel_t p = PIXEL_RGB( data[i * 4 + 0], data[i * 4 + 1], data[i * 4 + 2] );
-
-			if( p == TRANSPARENT_COLOR ) // that one means "nothing here"
-				p ^= 1;
+			const uint alpha = data[i * 4 + 3];
+			const pixel_t p = PIXEL_RGB( data[i * 4 + 0], data[i * 4 + 1], data[i * 4 + 2] );
 
 			tex->pixels[j][i] = p;
 			if( j == 0 && tex->alpha_pixels )
 			{
-				tex->alpha_pixels[i] = PIXEL_PACK_ALPHA( p, ( data[i * 4 + 3] * 7 + 127 ) / 255 );
-				if( !sw_noalphabrushes.value && data[i * 4 + 3] < 128 && FBitSet( pic->flags, IMAGE_ONEBIT_ALPHA ))
-					tex->pixels[j][i] = TRANSPARENT_COLOR;         // 0000 0011 0100 1001;
+				tex->alpha_pixels[i] = ( p & ~PIXEL_OPAQUE ) | alpha << 24;
+				if( !sw_noalphabrushes.value && alpha < 128 && FBitSet( pic->flags, IMAGE_ONEBIT_ALPHA ))
+					tex->pixels[j][i] = TRANSPARENT_COLOR;
 			}
-
 		}
 
 		if( mipCount > 1 )

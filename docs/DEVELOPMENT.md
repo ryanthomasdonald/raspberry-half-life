@@ -8,7 +8,8 @@ they are, and the traps already found. The user-facing overview is in
 
 **It runs on a Pi 4** (test2, 2026-12-26): 60 FPS some of the time at 800x600,
 with one core drawing (RENDER 10.3 ms, SCALE 3.4 ms at the tram's round door).
-test3 draws on all four and fixes the crash on the first autosave. Then the Pi 5 (Raspberry DOOM's pi5 defconfig and
+Update 3 draws on all four: 6.4 ms there, 3 to 5 ms in the first labs. Update 4
+is in full colour (to be measured). Then the Pi 5 (Raspberry DOOM's pi5 defconfig and
 board files), and Opposing Force and Blue Shift.
 
 ### On the first Pi boot, check
@@ -42,10 +43,14 @@ board files), and Opposing Force and Blue Shift.
   read-only 0.7 s after the last write, on its own thread. Files are written
   beside the old one and renamed over it, except the running game's
   `save/*.HL?` scratch files.
-* **Pixels: 5-6-5 on a curve** (`common/sw_encoding.h`). The scaler looks up
-  every pixel's colour anyway, so the encoding is free to choose: more steps
-  in the dark. Everything that makes or mixes pixels goes through
-  `PIXEL_RGB`, `PIXEL_LIT` and the `BLEND_*` functions in `r_local.h`.
+* **Pixels are 8-8-8-8** (`pixel_t`), the screen's own format, and the renderer
+  draws right into the frame the scaler reads. Upstream's 5-6-5 showed as rings
+  on every lit wall, or as dots with dithering. Light is in colour, on surfaces,
+  decals and models. A triangle has one tint and a brightness at each corner
+  (`_TriColor4f`), which is what beams fade with.
+* **Saving doesn't stop the game** (`filesystem/cardguard.c`): files are written
+  to memory, and a thread puts them on the card, in order. The running game's own
+  `save/*.HL?` files never leave RAM.
 * **The world is drawn on every core** (`ref/soft/r_spans.c`). The edge list
   leaves each pixel to one surface, so the spans can be drawn in any order: they
   are queued, and threads take strips of 16 lines. Anything that is about to
@@ -85,6 +90,8 @@ Worth offering upstream.
   `*.HL?`, `*.wad`, `*.sav`..., and the engine refuses to open names starting
   with a dot: the first autosave (stepping out of the tram) crashed. Our
   `listdirectory` skips them. Test with them: they are on every Mac user's card.
+* **The Pi has no clock**: each power-on was 1970, so new saves were listed last,
+  below all the old ones. The launcher starts the clock from the newest save.
 * **Two test runs must not share a game folder**: the level changes write the
   same `save/*.HL?` files.
 * **waf refuses a copied build folder** (it prints that it isn't configured, and

@@ -21,10 +21,8 @@ typedef struct {
                             * while the caller draws the next (one more
                             * frame of latency; see present_queue.h).
                             * Default 0; RHL_BUFFERED=1 turns it on. */
-    const uint32_t *lut16; /* 16-bit frames (rv_present16): the XRGB8888
-                            * colour of each pixel value, 65536 entries,
-                            * which must stay valid. NULL: 8-bit frames
-                            * (rv_present). */
+    int true_colour;       /* 1 = rv_present takes XRGB8888 frames,
+                            * 0 = 8-bit ones (rv_set_palette) */
 } rv_config;
 
 typedef struct {
@@ -50,10 +48,8 @@ void rv_default_config(rv_config *cfg, int src_w, int src_h);
 int  rv_init(const rv_config *cfg);
 void rv_get_info(rv_info *info);
 void rv_set_palette(const uint8_t rgb[768]); /* 256 x (r,g,b) */
-void rv_present(const uint8_t *src);         /* src_w * src_h indexed pixels */
-/* With cfg.lut16: src_w * src_h 16-bit pixels, in any encoding. */
-void rv_present16(const uint16_t *src);
-/* True-colour frame: src_w * src_h XRGB8888 pixels (the loader). */
+void rv_present(const void *src);            /* src_w * src_h pixels */
+/* A true-colour frame whatever the configuration (the loader). */
 void rv_present32(const uint32_t *src);
 /* Block until the last presented frame is on screen (with vsync: the next
  * vertical blank). Call this *before* drawing a frame, so the frame is

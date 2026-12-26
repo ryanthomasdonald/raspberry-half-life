@@ -146,6 +146,24 @@ for f in "$GAME_DIR"/valve/*.rhltmp "$GAME_DIR"/valve/save/*.rhltmp; do
 	boot_rw ro
 done
 
+# The Pi has no clock of its own: every power-on starts in 1970, and a game saved
+# then is at the very end of the Load Game list, which puts the newest first. So
+# start from the newest of the saves (and of our own files), and a minute more.
+set_clock() {
+	newest=$(ls -t "$GAME_DIR"/valve/save/*.sav "$GAME_DIR"/valve/*.cfg \
+		/boot/engine/version.txt /etc/rhl-version 2>/dev/null | head -n 1)
+	[ -n "$newest" ] || return 0
+	then=$(date -r "$newest" +%s 2>/dev/null) || return 0
+	# (nothing beyond 2100: some file with a nonsense date)
+	if [ "$then" -gt "$(date +%s)" ] && [ "$then" -lt 4102444800 ]; then
+		date -s "@$((then + 60))" > /dev/null 2>&1
+		echo "rhl-launch: clock set after $newest: $(date)" >> /tmp/rhl-boot.log
+	fi
+}
+[ -n "${RHL_BOOT_MOUNT:-}" ] && set_clock	# (never a PC's)
+
+rm -rf /tmp/rhl-save-*	# the running game's own files, if it crashed
+
 cpu_governor "${RHL_CPU_GOVERNOR:-performance}"
 blank
 # A test image takes a newer engine from the card, if there is one: the files of

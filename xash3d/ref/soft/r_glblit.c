@@ -1,5 +1,4 @@
 #include "r_local.h"
-#include "sw_encoding.h"
 #define APIENTRY_LINKAGE static
 #include "../gl/gl_export.h"
 
@@ -12,7 +11,7 @@ struct swblit_s
 	void     (*pUnlockBuffer)( void );
 	qboolean (*pCreateBuffer)( int width, int height, uint *stride, uint *bpp, uint *r, uint *g, uint *b );
 	uint     rotate;
-	qboolean raw; // the platform takes our own pixel encoding
+	qboolean direct; // the platform's buffer has our own pixels: draw right into it
 	qboolean gl1;
 } swblit;
 
@@ -339,79 +338,31 @@ static int COUNT_BITS( uint mask )
 	return i;
 }
 
-// the screen's colour for every pixel value, in its own format
-static void R_BuildScreenMap( void )
+// how a pixel becomes one of the screen's
+static struct
 {
-	const uint rshift = FIRST_BIT( swblit.rmask ), gshift = FIRST_BIT( swblit.gmask ), bshift = FIRST_BIT( swblit.bmask );
-	const uint rmax = MASK( COUNT_BITS( swblit.rmask )), gmax = MASK( COUNT_BITS( swblit.gmask )), bmax = MASK( COUNT_BITS( swblit.bmask ));
+	uint rloss, rshift, gloss, gshift, bloss, bshift;
+} out;
 
-	for( uint i = 0; i < 65536; i++ )
-	{
-		const uint c = SW_PixelToXRGB( i );
-		const uint r = (( c >> 16 & 255 ) * rmax + 127 ) / 255;
-		const uint g = (( c >> 8 & 255 ) * gmax + 127 ) / 255;
-		const uint b = (( c & 255 ) * bmax + 127 ) / 255;
-		const uint out = r << rshift | g << gshift | b << bshift;
-
-		if( swblit.bpp == 2 )
-			vid.screen[i] = out;
-		else
-			vid.screen32[i] = out;
-	}
+static void R_SetupScreenFormat( void )
+{
+	out.rloss = 8 - Q_min( COUNT_BITS( swblit.rmask ), 8 );
+	out.gloss = 8 - Q_min( COUNT_BITS( swblit.gmask ), 8 );
+	out.bloss = 8 - Q_min( COUNT_BITS( swblit.bmask ), 8 );
+	out.rshift = FIRST_BIT( swblit.rmask );
+	out.gshift = FIRST_BIT( swblit.gmask );
+	out.bshift = FIRST_BIT( swblit.bmask );
 }
 
-/*
-========================
-R_InitColors
-
-The tables of the pixels' encoding, and every pixel value at every light level.
-Needed before the first texture is loaded
-========================
-*/
-void R_InitColors( void )
+static inline uint R_ScreenPixel( pixel_t p )
 {
-	static qboolean done;
-	byte lit5[32][32], lit6[32][64];
-
-	if( done )
-		return;
-	done = true;
-
-	R_InitLightDither();
-
-	for( int i = 0; i < 256; i++ )
-	{
-		vid.encode5[i] = SW_Encode( i / 255.0, 31 );
-		vid.encode6[i] = SW_Encode( i / 255.0, 63 );
-	}
-
-	for( int light = 0; light < 32; light++ )
-	{
-		for( int i = 0; i < 32; i++ )
-			lit5[light][i] = SW_Encode( SW_Decode( i, 31 ) * light / 31.0, 31 );
-		for( int i = 0; i < 64; i++ )
-			lit6[light][i] = SW_Encode( SW_Decode( i, 63 ) * light / 31.0, 63 );
-	}
-
-	for( uint light = 0; light < 32; light++ )
-	{
-		for( uint i = 0; i < 65536; i++ )
-		{
-			pixel_t p = lit5[light][i >> 11] << 11 | lit6[light][i >> 5 & 63] << 5 | lit5[light][i & 31];
-
-			if( p == TRANSPARENT_COLOR ) // that one means "nothing here"
-				p ^= 1;
-			vid.colormap[light << 16 | i] = p;
-		}
-	}
+	return PIXEL_R( p ) >> out.rloss << out.rshift | PIXEL_G( p ) >> out.gloss << out.gshift | PIXEL_B( p ) >> out.bloss << out.bshift;
 }
 
 static qboolean R_AllocScreen( void );
 
 qboolean R_InitBlit( qboolean glblit )
 {
-	R_InitColors();
-
 	if( glblit && swblit.gl1 )
 	{
 		swblit.pLockBuffer = R_Lock_GL1;
@@ -460,18 +411,7 @@ static qboolean R_AllocScreen( void )
 				   &swblit.rmask, &swblit.gmask, &swblit.bmask ))
 		return false;
 
-	// no colour masks: the platform takes our own pixels as they are
-	// (the table is still for screenshots)
-	swblit.raw = !swblit.rmask && !swblit.gmask && !swblit.bmask;
-	if( swblit.raw )
-	{
-		swblit.bpp = 4;
-		swblit.rmask = 0xff0000;
-		swblit.gmask = 0x00ff00;
-		swblit.bmask = 0x0000ff;
-	}
-
-	R_BuildScreenMap();
+	R_SetupScreenFormat();
 	vid.width = gpGlobals->width;
 	vid.height = gpGlobals->height;
 	vid.rowbytes = gpGlobals->width; // rowpixels
@@ -479,18 +419,29 @@ static qboolean R_AllocScreen( void )
 		free( d_pzbuffer );
 	d_pzbuffer = malloc( vid.width * vid.height * 2 + 64 );
 
-	if( vid.buffer )
+	if( !swblit.direct )
 		free( vid.buffer );
-	vid.buffer = malloc( vid.width * vid.height * sizeof( pixel_t ));
+	vid.buffer = NULL;
 
-	return true;
+	// (only our own platform keeps its buffer in place, and readable)
+	swblit.direct = false;
+#ifdef XASH_RPI
+	if( swblit.pLockBuffer == gEngfuncs.SW_LockBuffer && !swblit.rotate && swblit.bpp == 4 && swblit.stride == vid.width
+		&& swblit.rmask == 0xff0000 && swblit.gmask == 0x00ff00 && swblit.bmask == 0x0000ff )
+	{
+		vid.buffer = swblit.pLockBuffer();
+		swblit.direct = vid.buffer != NULL;
+	}
+#endif
+	if( !vid.buffer )
+		vid.buffer = malloc( vid.width * vid.height * sizeof( pixel_t ));
+
+	return vid.buffer && d_pzbuffer;
 }
 
 void R_BlitScreen( void )
 {
-	void *buffer = swblit.pLockBuffer();
-//	gEngfuncs.Con_Printf("blit begin\n");
-	// memset( vid.buffer, 10, vid.width * vid.height );
+	byte *buffer = swblit.pLockBuffer();
 
 	if( !buffer || gpGlobals->width != vid.width || gpGlobals->height != vid.height )
 	{
@@ -499,158 +450,36 @@ void R_BlitScreen( void )
 		gEngfuncs.Con_Printf( "post allocscrn\n" );
 		return;
 	}
-	if( swblit.raw )
+
+	if( !swblit.direct )
 	{
-		pixel_t *dst = buffer;
+		// rotated, a line goes down a column, from the right
+		const int step = ( swblit.rotate ? (int)swblit.stride : 1 ) * (int)swblit.bpp;
 
 		for( int v = 0; v < vid.height; v++ )
-			memcpy( dst + v * swblit.stride, vid.buffer + v * vid.rowbytes, vid.width * sizeof( pixel_t ));
-
-		swblit.pUnlockBuffer();
-		return;
-	}
-	// return;
-	// byte *buf = vid.buffer;
-
-	// #pragma omp parallel for schedule(static)
-	// gEngfuncs.Con_Printf("swblit %d %d", swblit.bpp, vid.height );
-	if( swblit.rotate )
-	{
-		if( swblit.bpp == 2 )
 		{
-			unsigned short *pbuf = buffer;
-			for( int v = 0; v < vid.height; v++ )
+			const pixel_t *src = vid.buffer + vid.rowbytes * v;
+			byte *dst = buffer + ( swblit.rotate ? swblit.stride - v - 1 : swblit.stride * v ) * swblit.bpp;
+
+			for( int u = 0; u < vid.width; u++, dst += step )
 			{
-				uint start = vid.rowbytes * v;
-				uint d = swblit.stride - v - 1;
+				const uint s = R_ScreenPixel( src[u] );
 
-				for( int u = 0; u < vid.width; u++ )
+				if( swblit.bpp == 2 )
+					*(uint16_t *)dst = s;
+				else if( swblit.bpp == 4 )
+					*(uint32_t *)dst = s;
+				else
 				{
-					unsigned int s = vid.screen[vid.buffer[start + u]];
-					pbuf[d] = s;
-					d += swblit.stride;
-				}
-			}
-		}
-		else if( swblit.bpp == 4 )
-		{
-			unsigned int *pbuf = buffer;
-
-			for( int v = 0; v < vid.height; v++ )
-			{
-				uint start = vid.rowbytes * v;
-				uint d = swblit.stride - v - 1;
-
-				for( int u = 0; u < vid.width; u++ )
-				{
-					unsigned int s = vid.screen32[vid.buffer[start + u]];
-					pbuf[d] = s;
-					d += swblit.stride;
-				}
-			}
-		}
-		else if( swblit.bpp == 3 )
-		{
-			byte *pbuf = buffer;
-			for( int v = 0; v < vid.height; v++ )
-			{
-				uint start = vid.rowbytes * v;
-				uint d = swblit.stride - v - 1;
-
-				for( int u = 0; u < vid.width; u++ )
-				{
-					unsigned int s = vid.screen32[vid.buffer[start + u]];
-					pbuf[( d ) * 3] = s;
-					s = s >> 8;
-					pbuf[( d ) * 3 + 1] = s;
-					s = s >> 8;
-					pbuf[( d ) * 3 + 2] = s;
-					d += swblit.stride;
-				}
-			}
-		}
-	}
-	else
-	{
-		if( swblit.bpp == 2 )
-		{
-			unsigned short *pbuf = buffer;
-			for( int v = 0; v < vid.height; v++ )
-			{
-				uint start = vid.rowbytes * v;
-				uint dstart = swblit.stride * v;
-
-				for( int u = 0; u < vid.width; u++ )
-				{
-					unsigned int s = vid.screen[vid.buffer[start + u]];
-					pbuf[dstart + u] = s;
-				}
-			}
-		}
-		else if( swblit.bpp == 4 )
-		{
-			unsigned int *pbuf = buffer;
-
-			for( int v = 0; v < vid.height; v++ )
-			{
-				uint start = vid.rowbytes * v;
-				uint dstart = swblit.stride * v;
-
-				for( int u = 0; u < vid.width; u++ )
-				{
-					unsigned int s = vid.screen32[vid.buffer[start + u]];
-					pbuf[dstart + u] = s;
-				}
-			}
-		}
-		else if( swblit.bpp == 3 )
-		{
-			byte *pbuf = buffer;
-			for( int v = 0; v < vid.height; v++ )
-			{
-				uint start = vid.rowbytes * v;
-				uint dstart = swblit.stride * v;
-
-				for( int u = 0; u < vid.width; u++ )
-				{
-					unsigned int s = vid.screen32[vid.buffer[start + u]];
-					pbuf[( dstart + u ) * 3] = s;
-					s = s >> 8;
-					pbuf[( dstart + u ) * 3 + 1] = s;
-					s = s >> 8;
-					pbuf[( dstart + u ) * 3 + 2] = s;
+					dst[0] = s;
+					dst[1] = s >> 8;
+					dst[2] = s >> 16;
 				}
 			}
 		}
 	}
 
 	swblit.pUnlockBuffer();
-//	gEngfuncs.Con_Printf("blit end\n");
-}
-
-static uint32_t Get8888PixelAt( int u, int start )
-{
-	uint32_t s;
-	switch( swblit.bpp )
-	{
-	case 2:
-	{
-		pixel_t color = vid.screen[vid.buffer[start + u]];
-		uint8_t c[3];
-		c[0] = (((( color >> 11 ) & 0x1F ) * 527 ) + 23 ) >> 6;
-		c[1] = (((( color >> 5 ) & 0x3F ) * 259 ) + 33 ) >> 6;
-		c[2] = (((( color ) & 0x1F ) * 527 ) + 23 ) >> 6;
-
-		s = c[0] << 16 | c[1] << 8 | c[2];
-		break;
-	}
-	case 3:
-	case 4:
-	default:
-		s = vid.screen32[vid.buffer[start + u]];
-		break;
-	}
-	return s | 0xFF000000;
 }
 
 qboolean GAME_EXPORT VID_ScreenShot( const char *filename, int shot_type )
@@ -668,36 +497,13 @@ qboolean GAME_EXPORT VID_ScreenShot( const char *filename, int shot_type )
 	r_shot->buffer = Mem_Malloc( r_temppool, r_shot->size );
 
 	// get screen frame
-	if( swblit.rotate )
+	for( int v = 0; v < vid.height; v++ )
 	{
-		uint32_t *pbuf = (uint32_t *)r_shot->buffer;
+		const pixel_t *src = vid.buffer + vid.rowbytes * ( vid.height - v - 1 );
+		uint32_t *dst = (uint32_t *)r_shot->buffer + vid.width * v;
 
-		for( int v = 0; v < vid.height; v++ )
-		{
-			uint start = vid.rowbytes * ( vid.height - v - 1 );
-			uint d = swblit.stride - v - 1;
-
-			for( int u = 0; u < vid.width; u++ )
-			{
-				pbuf[d] = Get8888PixelAt( u, start );
-				d += swblit.stride;
-			}
-		}
-	}
-	else
-	{
-		uint32_t *pbuf = (uint32_t *)r_shot->buffer;
-
-		for( int v = 0; v < vid.height; v++ )
-		{
-			uint start = vid.rowbytes * ( vid.height - v - 1 );
-			uint dstart = swblit.stride * v;
-
-			for( int u = 0; u < vid.width; u++ )
-			{
-				pbuf[dstart + u] = Get8888PixelAt( u, start );
-			}
-		}
+		for( int u = 0; u < vid.width; u++ )
+			dst[u] = src[u] | PIXEL_OPAQUE;
 	}
 
 	switch( shot_type )

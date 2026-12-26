@@ -67,7 +67,7 @@ static void D_DrawTurbulent8ZSpan( void )
 		if( *r_turb_pz <= ( r_turb_izi >> 16 ))
 		{
 			pixel_t btemp = *( r_turb_pbase + ( tturb << 6 ) + sturb );
-			if( alpha == 7 )
+			if( alpha == 255 )
 				*r_turb_pdest = btemp;
 			else
 				*r_turb_pdest = BLEND_ALPHA( alpha, btemp, *r_turb_pdest );
@@ -228,8 +228,8 @@ void TurbulentZ8( espan_t *pspan, int alpha1 )
 	float     sdivz16stepu, tdivz16stepu, zi16stepu;
 	alpha = alpha1;
 
-	if( alpha > 7 )
-		alpha = 7;
+	if( alpha > 255 )
+		alpha = 255;
 	if( alpha == 0 )
 		return;
 
@@ -905,8 +905,8 @@ void D_BlendSpans16( espan_t *pspan, int alpha )
 	int       izi, izistep;
 	short     *pz;
 
-	if( alpha > 7 )
-		alpha = 7;
+	if( alpha > 255 )
+		alpha = 255;
 	if( alpha == 0 )
 		return;
 
@@ -1032,7 +1032,7 @@ void D_BlendSpans16( espan_t *pspan, int alpha )
 
 						if( btemp != TRANSPARENT_COLOR )
 						{
-							if( alpha != 7 )
+							if( alpha != 255 )
 								btemp = BLEND_ALPHA( alpha, btemp, *pdest );
 							*pdest = btemp;
 						}
@@ -1074,7 +1074,7 @@ void D_BlendSpans16( espan_t *pspan, int alpha )
 
 						if( btemp != TRANSPARENT_COLOR )
 						{
-							if( alpha != 7 )
+							if( alpha != 255 )
 								btemp = BLEND_ALPHA( alpha, btemp, *pdest );
 							*pdest = btemp;
 						}

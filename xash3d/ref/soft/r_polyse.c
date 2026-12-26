@@ -686,19 +686,10 @@ void R_DrawTriangle( void )
 	}
 }
 
-static inline qboolean R_DrawCheckBounds( pixel_t *lptex )
+static inline qboolean R_PolysetCheckBounds( const pixel_t *lptex, int lsfrac, int ltfrac, int lcount )
 {
-	pixel_t *skin = r_affinetridesc.pskin;
-	if( lptex - skin < 0 || lptex - skinend >= 0 )
-		return false;
-	return true;
-}
-
-static inline qboolean R_PolysetCheckBounds( pixel_t *lptex, int lsfrac, int ltfrac, int lcount )
-{
-	pixel_t *start, *end;
-	start = r_affinetridesc.pskin;
-	end = skinend;
+	const pixel_t *start = r_affinetridesc.pskin;
+	const pixel_t *end = skinend;
 
 	// span is linear, so only need to check first and last
 	if( lptex - start < 0 || lptex - end >= 0 )
@@ -709,31 +700,40 @@ static inline qboolean R_PolysetCheckBounds( pixel_t *lptex, int lsfrac, int ltf
 
 	lptex = lptex + a_ststepxwhole * lcount + (( lsfrac + ( a_sstepxfrac * lcount )) >> 16 ) + (( ltfrac + ( a_tstepxfrac * lcount )) >> 16 ) * r_affinetridesc.skinwidth;
 
-	if( lptex - start < 0 || lptex - end >= 0 )
-		return false;
-
-
-	return true;
+	return lptex - start >= 0 && lptex - end < 0;
 }
 
 /*
 ================
-R_PolysetDrawSpans8
+R_PolysetSpans
+
+A triangle's lines, in one of the ways below (each its own function, so that the
+choice isn't made at every pixel)
 ================
 */
-void R_PolysetDrawSpansBlended( spanpackage_t *pspanpackage )
+typedef enum
 {
-	int     lcount;
-	pixel_t *lpdest;
-	pixel_t *lptex;
-	int     lsfrac, ltfrac;
-	int     llight;
-	int     lzi;
-	short   *lpz;
+	PS_FILL,             // opaque, and into the depth buffer
+	PS_BLENDED,          // the colour's alpha
+	PS_TEXTURE_BLENDED,  // the texture's alpha (in 2D the colour's too)
+	PS_ADDITIVE,
+	PS_TEXTURE_ADDITIVE, // by the texture's alpha
+	PS_GLOW,             // additive, in front of everything
+	PS_ENTITY_BLENDED,   // the entity's alpha, no light
+} polyset_style_t;
+
+static inline __attribute__(( always_inline )) void R_PolysetSpans( spanpackage_t *pspanpackage, const polyset_style_t style )
+{
+	const uint tintr = vid.tint[0], tintg = vid.tint[1], tintb = vid.tint[2];
+	const int  zistep = r_zistepx, lstep = r_lstepx;
+	const int  sfracstep = a_sstepxfrac, tfracstep = a_tstepxfrac, texstep = a_ststepxwhole;
+	const int  skinwidth = r_affinetridesc.skinwidth;
+	const uint coloralpha = style == PS_ENTITY_BLENDED ? (uint)( bound( 0.0f, tr.blend, 1.0f ) * 255.0f )
+		: ( style == PS_BLENDED || vid.is2d ) ? vid.alpha : 255;
 
 	do
 	{
-		lcount = d_aspancount - pspanpackage->count;
+		int lcount = d_aspancount - pspanpackage->count;
 
 		errorterm += erroradjustup;
 		if( errorterm >= 0 )
@@ -746,516 +746,97 @@ void R_PolysetDrawSpansBlended( spanpackage_t *pspanpackage )
 			d_aspancount += ubasestep;
 		}
 
-		if( lcount )
+		const spanpackage_t *p = pspanpackage++;
+
+		if( lcount <= 0 || !R_PolysetCheckBounds( p->ptex, p->sfrac, p->tfrac, lcount ))
+			continue;
+
+		pixel_t       *lpdest = p->pdest;
+		const pixel_t *lptex = p->ptex;
+		short         *lpz = p->pz;
+		int           lsfrac = p->sfrac, ltfrac = p->tfrac;
+		int           llight = p->light, lzi = p->zi;
+
+		do
 		{
-			lpdest = pspanpackage->pdest;
-			lptex = pspanpackage->ptex;
-			lpz = pspanpackage->pz;
-			lsfrac = pspanpackage->sfrac;
-			ltfrac = pspanpackage->tfrac;
-			llight = pspanpackage->light;
-			lzi = pspanpackage->zi;
-			pspanpackage++;
-#if BOUNDCHECK_MODE == 0
-			if( !R_PolysetCheckBounds( lptex, lsfrac, ltfrac, lcount ))
-				continue;
-#endif
-			do
+			const pixel_t texel = *lptex;
+
+			if( PIXEL_A( texel ) && ( style == PS_GLOW || ( lzi >> 16 ) >= *lpz ))
 			{
-				if(( lzi >> 16 ) >= *lpz )
+				const uint l = bound( 0, llight, LIGHT_FULL );
+
+				if( style == PS_FILL )
 				{
-#if BOUNDCHECK_MODE == 1
-					if( !R_DrawCheckBounds( lptex ))
-						return;
-#endif
-
-					pixel_t temp = *lptex; // vid.colormap[*lptex + ( llight & 0xFF00 )];
-					int     alpha = vid.alpha;
-					temp = BLEND_COLOR( temp, vid.color );
-
-					if( alpha == 7 )
-						*lpdest = temp;
-					else if( alpha )
-						*lpdest = BLEND_ALPHA( alpha, temp, *lpdest );
+					*lpdest = PIXEL_LIT( texel, l * tintr >> 8, l * tintg >> 8, l * tintb >> 8 );
+					*lpz = lzi >> 16;
 				}
-				lpdest++;
-				lzi += r_zistepx;
-				lpz++;
-				llight += r_lstepx;
-				lptex += a_ststepxwhole;
-				lsfrac += a_sstepxfrac;
-				lptex += lsfrac >> 16;
-				lsfrac &= 0xFFFF;
-				ltfrac += a_tstepxfrac;
-				if( ltfrac & 0x10000 )
+				else if( style == PS_ADDITIVE || style == PS_GLOW || style == PS_TEXTURE_ADDITIVE )
 				{
-					lptex += r_affinetridesc.skinwidth;
-					ltfrac &= 0xFFFF;
+					const uint a = style == PS_TEXTURE_ADDITIVE ? l * ( PIXEL_A( texel ) + 1 ) >> 8 : l;
+
+					*lpdest = BLEND_ADD( PIXEL_LIT( texel, a * tintr >> 8, a * tintg >> 8, a * tintb >> 8 ), *lpdest );
+				}
+				else
+				{
+					const pixel_t src = style == PS_ENTITY_BLENDED ? texel : PIXEL_LIT( texel, l * tintr >> 8, l * tintg >> 8, l * tintb >> 8 );
+					uint alpha = coloralpha;
+
+					if( style == PS_TEXTURE_BLENDED )
+						alpha = alpha == 255 ? PIXEL_A( texel ) : ( alpha * PIXEL_A( texel ) + 127 ) / 255;
+					*lpdest = BLEND_ALPHA( alpha, src, *lpdest );
 				}
 			}
-			while( --lcount );
+			lpdest++;
+			lpz++;
+			lzi += zistep;
+			llight += lstep;
+			lptex += texstep;
+			lsfrac += sfracstep;
+			lptex += lsfrac >> 16;
+			lsfrac &= 0xFFFF;
+			ltfrac += tfracstep;
+			if( ltfrac & 0x10000 )
+			{
+				lptex += skinwidth;
+				ltfrac &= 0xFFFF;
+			}
 		}
-		else
-			pspanpackage++;
+		while( --lcount );
 	}
 	while( pspanpackage->count != -999999 );
 }
 
-
-/*
-================
-R_PolysetDrawSpansAdditiveGeneric
-================
-*/
-static inline void R_PolysetDrawSpansAdditiveGeneric( spanpackage_t *pspanpackage, qboolean alphatexture )
+void R_PolysetFillSpans8( spanpackage_t *spans )
 {
-	int     lcount;
-	pixel_t *lpdest;
-	pixel_t *lptex;
-	int     lsfrac, ltfrac;
-	int     llight;
-	int     lzi;
-	short   *lpz;
-
-	do
-	{
-		lcount = d_aspancount - pspanpackage->count;
-
-		errorterm += erroradjustup;
-		if( errorterm >= 0 )
-		{
-			d_aspancount += d_countextrastep;
-			errorterm -= erroradjustdown;
-		}
-		else
-		{
-			d_aspancount += ubasestep;
-		}
-
-		if( lcount )
-		{
-			lpdest = pspanpackage->pdest;
-			lptex = pspanpackage->ptex;
-			lpz = pspanpackage->pz;
-			lsfrac = pspanpackage->sfrac;
-			ltfrac = pspanpackage->tfrac;
-			llight = pspanpackage->light;
-			lzi = pspanpackage->zi;
-			pspanpackage++;
-#if BOUNDCHECK_MODE == 0
-			if( !R_PolysetCheckBounds( lptex, lsfrac, ltfrac, lcount ))
-				continue;
-#endif
-			do
-			{
-
-				if(( lzi >> 16 ) >= *lpz )
-				{
-#if BOUNDCHECK_MODE == 1
-					if( !R_DrawCheckBounds( lptex ))
-						return;
-#endif
-
-					pixel_t temp = *lptex; // vid.colormap[*lptex + ( llight & 0xFF00 )];
-					qboolean visible;
-
-					// a texture with alpha keeps it in the top bits, its pixels with none are left out
-					// as R_DrawStretchPic does it
-					if( alphatexture )
-					{
-						visible = ( temp >> 13 ) != 0;
-						temp = temp << 3;
-					}
-					else visible = temp != TRANSPARENT_COLOR;
-
-					if( visible )
-					{
-						temp = BLEND_COLOR( temp, vid.color );
-
-						*lpdest = BLEND_ADD( temp, *lpdest );
-					}
-
-				}
-				lpdest++;
-				lzi += r_zistepx;
-				lpz++;
-				llight += r_lstepx;
-				lptex += a_ststepxwhole;
-				lsfrac += a_sstepxfrac;
-				lptex += lsfrac >> 16;
-				lsfrac &= 0xFFFF;
-				ltfrac += a_tstepxfrac;
-				if( ltfrac & 0x10000 )
-				{
-					lptex += r_affinetridesc.skinwidth;
-					ltfrac &= 0xFFFF;
-				}
-			}
-			while( --lcount );
-		}
-		else
-			pspanpackage++;
-	}
-	while( pspanpackage->count != -999999 );
+	R_PolysetSpans( spans, PS_FILL );
 }
 
-/*
-================
-R_PolysetDrawSpansAdditive
-================
-*/
-void R_PolysetDrawSpansAdditive( spanpackage_t *pspanpackage )
+void R_PolysetDrawSpansBlended( spanpackage_t *spans )
 {
-	R_PolysetDrawSpansAdditiveGeneric( pspanpackage, false );
+	R_PolysetSpans( spans, PS_BLENDED );
 }
 
-/*
-================
-R_PolysetDrawSpansTextureAdditive
-================
-*/
-void R_PolysetDrawSpansTextureAdditive( spanpackage_t *pspanpackage )
+void R_PolysetDrawSpansTextureBlended( spanpackage_t *spans )
 {
-	R_PolysetDrawSpansAdditiveGeneric( pspanpackage, true );
+	R_PolysetSpans( spans, PS_TEXTURE_BLENDED );
 }
 
-
-/*
-================
-R_PolysetDrawSpans8
-================
-*/
-void R_PolysetDrawSpansGlow( spanpackage_t *pspanpackage )
+void R_PolysetDrawSpansAdditive( spanpackage_t *spans )
 {
-	int     lcount;
-	pixel_t *lpdest;
-	pixel_t *lptex;
-	int     lsfrac, ltfrac;
-	int     llight;
-	int     lzi;
-	short   *lpz;
-
-	do
-	{
-		lcount = d_aspancount - pspanpackage->count;
-
-		errorterm += erroradjustup;
-		if( errorterm >= 0 )
-		{
-			d_aspancount += d_countextrastep;
-			errorterm -= erroradjustdown;
-		}
-		else
-		{
-			d_aspancount += ubasestep;
-		}
-
-		if( lcount )
-		{
-			lpdest = pspanpackage->pdest;
-			lptex = pspanpackage->ptex;
-			lpz = pspanpackage->pz;
-			lsfrac = pspanpackage->sfrac;
-			ltfrac = pspanpackage->tfrac;
-			llight = pspanpackage->light;
-			lzi = pspanpackage->zi;
-			pspanpackage++;
-#if BOUNDCHECK_MODE == 0
-			if( !R_PolysetCheckBounds( lptex, lsfrac, ltfrac, lcount ))
-				continue;
-#endif
-			do
-			{
-				// if ((lzi >> 16) >= *lpz)
-				{
-#if BOUNDCHECK_MODE == 1
-					if( !R_DrawCheckBounds( lptex ))
-						return;
-#endif
-					pixel_t temp = *lptex; // vid.colormap[*lptex + ( llight & 0xFF00 )];
-					if( temp != TRANSPARENT_COLOR )
-					{
-						temp = BLEND_COLOR( temp, vid.color );
-
-						*lpdest = BLEND_ADD( temp, *lpdest );
-					}
-
-				}
-				lpdest++;
-				lzi += r_zistepx;
-				lpz++;
-				llight += r_lstepx;
-				lptex += a_ststepxwhole;
-				lsfrac += a_sstepxfrac;
-				lptex += lsfrac >> 16;
-				lsfrac &= 0xFFFF;
-				ltfrac += a_tstepxfrac;
-				if( ltfrac & 0x10000 )
-				{
-					lptex += r_affinetridesc.skinwidth;
-					ltfrac &= 0xFFFF;
-				}
-			}
-			while( --lcount );
-		}
-		else
-			pspanpackage++;
-	}
-	while( pspanpackage->count != -999999 );
+	R_PolysetSpans( spans, PS_ADDITIVE );
 }
 
-
-/*
-================
-R_PolysetDrawSpans8
-================
-*/
-void R_PolysetDrawSpansTextureBlended( spanpackage_t *pspanpackage )
+void R_PolysetDrawSpansTextureAdditive( spanpackage_t *spans )
 {
-	int     lcount;
-	pixel_t *lpdest;
-	pixel_t *lptex;
-	int     lsfrac, ltfrac;
-	int     llight;
-	int     lzi;
-	short   *lpz;
-	// in 2D, as R_DrawStretchPic does it: the colour's alpha too
-	int     coloralpha = vid.is2d ? vid.alpha : 7;
-
-	do
-	{
-		lcount = d_aspancount - pspanpackage->count;
-
-		errorterm += erroradjustup;
-		if( errorterm >= 0 )
-		{
-			d_aspancount += d_countextrastep;
-			errorterm -= erroradjustdown;
-		}
-		else
-		{
-			d_aspancount += ubasestep;
-		}
-
-		if( lcount )
-		{
-
-			lpdest = pspanpackage->pdest;
-			lptex = pspanpackage->ptex;
-			lpz = pspanpackage->pz;
-			lsfrac = pspanpackage->sfrac;
-			ltfrac = pspanpackage->tfrac;
-			llight = pspanpackage->light;
-			lzi = pspanpackage->zi;
-			pspanpackage++;
-#if BOUNDCHECK_MODE == 0
-			if( !R_PolysetCheckBounds( lptex, lsfrac, ltfrac, lcount ))
-				continue;
-#endif
-			do
-			{
-				if(( lzi >> 16 ) >= *lpz )
-				{
-#if BOUNDCHECK_MODE == 1
-					if( !R_DrawCheckBounds( lptex ))
-						return;
-#endif
-					pixel_t temp = *lptex; // vid.colormap[*lptex + ( llight & 0xFF00 )];
-
-					int     alpha = ( temp >> 13 ) & coloralpha;
-					temp = temp << 3;
-					temp = BLEND_COLOR( temp, vid.color );
-					if( alpha == 7 )
-						*lpdest = temp;
-					else if( alpha )
-						*lpdest = BLEND_ALPHA( alpha, temp, *lpdest );
-				}
-				lpdest++;
-				lzi += r_zistepx;
-				lpz++;
-				llight += r_lstepx;
-				lptex += a_ststepxwhole;
-				lsfrac += a_sstepxfrac;
-				lptex += lsfrac >> 16;
-				lsfrac &= 0xFFFF;
-				ltfrac += a_tstepxfrac;
-				if( ltfrac & 0x10000 )
-				{
-					lptex += r_affinetridesc.skinwidth;
-					ltfrac &= 0xFFFF;
-				}
-			}
-			while( --lcount );
-		}
-		else
-			pspanpackage++;
-	}
-	while( pspanpackage->count != -999999 );
+	R_PolysetSpans( spans, PS_TEXTURE_ADDITIVE );
 }
 
-
-
-/*
-================
-R_PolysetDrawSpans8
-================
-*/
-void R_PolysetDrawSpans8_33( spanpackage_t *pspanpackage )
+void R_PolysetDrawSpansGlow( spanpackage_t *spans )
 {
-	int     lcount;
-	pixel_t *lpdest;
-	pixel_t *lptex;
-	int     lsfrac, ltfrac;
-	int     llight;
-	int     lzi;
-	short   *lpz;
-
-	do
-	{
-		lcount = d_aspancount - pspanpackage->count;
-
-		errorterm += erroradjustup;
-		if( errorterm >= 0 )
-		{
-			d_aspancount += d_countextrastep;
-			errorterm -= erroradjustdown;
-		}
-		else
-		{
-			d_aspancount += ubasestep;
-		}
-
-		if( lcount )
-		{
-			lpdest = pspanpackage->pdest;
-			lptex = pspanpackage->ptex;
-			lpz = pspanpackage->pz;
-			lsfrac = pspanpackage->sfrac;
-			ltfrac = pspanpackage->tfrac;
-			llight = pspanpackage->light;
-			lzi = pspanpackage->zi;
-
-			do
-			{
-				if(( lzi >> 16 ) >= *lpz )
-				{
-					pixel_t temp = *lptex; // vid.colormap[*lptex + ( llight & 0xFF00 )];
-
-					if( temp != TRANSPARENT_COLOR )
-					{
-						int     alpha = tr.blend * 7;
-						if( alpha == 7 )
-							*lpdest = temp;
-						else if( alpha )
-							*lpdest = BLEND_ALPHA( alpha, temp, *lpdest );
-					}
-				}
-				lpdest++;
-				lzi += r_zistepx;
-				lpz++;
-				llight += r_lstepx;
-				lptex += a_ststepxwhole;
-				lsfrac += a_sstepxfrac;
-				lptex += lsfrac >> 16;
-				lsfrac &= 0xFFFF;
-				ltfrac += a_tstepxfrac;
-				if( ltfrac & 0x10000 )
-				{
-					lptex += r_affinetridesc.skinwidth;
-					ltfrac &= 0xFFFF;
-				}
-			}
-			while( --lcount );
-		}
-
-		pspanpackage++;
-	}
-	while( pspanpackage->count != -999999 );
+	R_PolysetSpans( spans, PS_GLOW );
 }
 
-void R_PolysetFillSpans8( spanpackage_t *pspanpackage )
+void R_PolysetDrawSpans8_33( spanpackage_t *spans )
 {
-	// int				color;
-	int lcount;
-// FIXME: do z buffering
-
-	// color = d_aflatcolor++ * 10;
-
-	do
-	{
-		lcount = d_aspancount - pspanpackage->count;
-		// d_ptex + a_ststepxwhole * lcount  + ((a_sstepxfrac * lcount) >> 16) + ((a_tstepxfrac * lcount) >> 16)*r_affinetridesc.skinwidth;
-
-		errorterm += erroradjustup;
-		if( errorterm >= 0 )
-		{
-			d_aspancount += d_countextrastep;
-			errorterm -= erroradjustdown;
-		}
-		else
-		{
-			d_aspancount += ubasestep;
-		}
-
-		if( lcount )
-		{
-			int     lsfrac, ltfrac;
-			pixel_t *lpdest;
-			pixel_t *lptex;
-			int     llight;
-			int     lzi;
-			short   *lpz;
-
-
-			lpdest = pspanpackage->pdest;
-			lptex = pspanpackage->ptex;
-			lpz = pspanpackage->pz;
-			lsfrac = pspanpackage->sfrac;
-			ltfrac = pspanpackage->tfrac;
-			llight = pspanpackage->light;
-			lzi = pspanpackage->zi;
-			pspanpackage++;
-#if BOUNDCHECK_MODE == 0
-			if( !R_PolysetCheckBounds( lptex, lsfrac, ltfrac, lcount ))
-				continue;
-#endif
-
-			do
-			{
-				if(( lzi >> 16 ) >= *lpz )
-				{
-#if BOUNDCHECK_MODE == 1
-					if( !R_DrawCheckBounds( lptex ))
-						return;
-#endif
-					pixel_t src = *lptex;
-					if( src != TRANSPARENT_COLOR )
-					{
-						*lpdest = PIXEL_LIT( src, llight );
-						*lpz = lzi >> 16;
-					}
-				}
-				lpdest++;
-				lzi += r_zistepx;
-				lpz++;
-				llight += r_lstepx;
-				lptex += a_ststepxwhole;
-				lsfrac += a_sstepxfrac;
-				lptex += lsfrac >> 16;
-				lsfrac &= 0xFFFF;
-				ltfrac += a_tstepxfrac;
-				if( ltfrac & 0x10000 )
-				{
-					lptex += r_affinetridesc.skinwidth;
-					ltfrac &= 0xFFFF;
-				}
-			}
-			while( --lcount );
-		}
-		else
-			pspanpackage++;
-	}
-	while( pspanpackage->count != -999999 );
+	R_PolysetSpans( spans, PS_ENTITY_BLENDED );
 }
-
-

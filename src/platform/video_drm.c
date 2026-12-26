@@ -49,7 +49,7 @@ static struct {
     int modes;
     int buffered;               /* frames go through present_queue */
     rs_fit fit;
-    const uint32_t *lut16;      /* 16-bit frames: their colours */
+    int true_colour;            /* frames are XRGB8888, not 8-bit */
     const uint32_t *ov;         /* buffered: the overlay, for pq_submit */
     int ow, oh;
 } V = { .fd = -1 };
@@ -325,7 +325,7 @@ int rv_init(const rv_config *cfg)
         rot = ph > pw ? 90 : 0; /* portrait panel -> play in landscape */
 
     V.fit = cfg->fit;
-    V.lut16 = cfg->lut16;
+    V.true_colour = cfg->true_colour;
     if (rs_setup(&V.sc, cfg->src_w, cfg->src_h, pw, ph, (rs_rotation)rot,
                  cfg->fit) < 0) {
         fprintf(stderr, "video: bad scaler setup (rotation %d)\n", rot);
@@ -337,7 +337,7 @@ int rv_init(const rv_config *cfg)
          * helpers take the others */
         int n = rs_bands_from_env();
         rs_set_bands(&V.sc, n > 1 ? n - 1 : 1);
-        V.buffered = pq_start(show_frame, cfg->src_w, cfg->src_h, V.lut16 ? 2 : 1) == 0;
+        V.buffered = pq_start(show_frame, cfg->src_w, cfg->src_h, V.true_colour ? 4 : 1) == 0;
     } else
         rs_set_bands(&V.sc, rs_bands_from_env());
     printf("video: scaling in %d band(s)%s\n", V.sc.bands,
@@ -481,11 +481,11 @@ void rv_wait_ready(void)
 
 static void flip(dumb_buf *b);
 
-/* A frame in the game's own pixels: 8-bit, or 16-bit with V.lut16. */
+/* A frame in the game's own pixels. */
 static void blit(dumb_buf *b, const uint8_t *src, const uint32_t pal[256])
 {
-    if (V.lut16)
-        rs_blit16(&V.sc, b->map, b->pitch, (const uint16_t *)(const void *)src, V.lut16);
+    if (V.true_colour)
+        rs_blit32(&V.sc, b->map, b->pitch, (const uint32_t *)(const void *)src);
     else
         rs_blit(&V.sc, b->map, b->pitch, src, pal);
 }
@@ -507,7 +507,7 @@ static void show_frame(const uint8_t *src, const uint32_t pal[256],
     flip(b);
 }
 
-void rv_present(const uint8_t *src)
+void rv_present(const void *src)
 {
     if (V.fd < 0)
         return;
@@ -527,12 +527,6 @@ void rv_present(const uint8_t *src)
     T.scale += now_s() - t1;
     pthread_mutex_unlock(&T_lock);
     flip(b);
-}
-
-void rv_present16(const uint16_t *src)
-{
-    if (V.lut16)
-        rv_present((const uint8_t *)src);
 }
 
 void rv_present32(const uint32_t *src)
@@ -600,7 +594,7 @@ int rv_resize(int src_w, int src_h, int fit)
     for (int i = 0; i < 2; i++)  /* new borders */
         rs_clear(&V.sc, V.buf[i].map, V.buf[i].pitch, 0xff000000u);
     if (buffered)
-        V.buffered = pq_start(show_frame, src_w, src_h, V.lut16 ? 2 : 1) == 0;
+        V.buffered = pq_start(show_frame, src_w, src_h, V.true_colour ? 4 : 1) == 0;
     return 0;
 }
 

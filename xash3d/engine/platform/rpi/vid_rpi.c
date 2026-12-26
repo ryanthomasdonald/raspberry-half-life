@@ -18,7 +18,6 @@ GNU General Public License for more details.
 #include "client.h"
 #include "vid_common.h"
 #include "rpi.h"
-#include "sw_encoding.h"
 #include "hw/video.h"
 #include "hw/stats.h"
 
@@ -26,10 +25,8 @@ GNU General Public License for more details.
 The display always stays in its own native mode; a video mode here is only the
 size of the game's frame, which the scaler fits to the screen.
 
-The renderer keeps its pixels in a 16-bit encoding of its own (sw_encoding.h) and
-hands them over as they are (SW_CreateBuffer returns no colour masks: see
-R_BlitScreen in ref/soft). The scaler turns them into screen colours, on all
-cores, while it scales.
+The renderer draws straight into our frame (XRGB8888, as the screen's own: see
+R_AllocScreen in ref/soft), and the scaler enlarges it onto the screen, on all cores.
 */
 
 static vidmode_t vidmodes[] =
@@ -57,19 +54,12 @@ static struct
 	qboolean up;
 	rv_info  info;
 	int      width, height;
-	uint16_t *frame;
-	uint32_t *colours; // renderer pixel -> XRGB8888
+	uint32_t *frame;
 	int      vsync;
 	int      shown; // frames so far
 	vidmode_t *modes[ARRAYSIZE( vidmodes )]; // those that fit on this screen
 	int      num_modes;
 } vid_rpi;
-
-static void VID_BuildColours( void )
-{
-	for( int i = 0; i < 65536; i++ )
-		vid_rpi.colours[i] = SW_PixelToXRGB( i );
-}
 
 // the display's lines at the foot of the verbose stats panel
 static void VID_StatsLines( void )
@@ -112,13 +102,8 @@ qboolean R_Init_Video( ref_graphic_apis_t type )
 
 	if( !vid_rpi.up )
 	{
-		vid_rpi.colours = malloc( 65536 * sizeof( *vid_rpi.colours ));
-		if( !vid_rpi.colours )
-			return false;
-		VID_BuildColours();
-
 		rv_default_config( &cfg, DEFAULT_WIDTH, DEFAULT_HEIGHT );
-		cfg.lut16 = vid_rpi.colours;
+		cfg.true_colour = true;
 		if( rv_init( &cfg ) < 0 )
 		{
 			Con_Printf( S_ERROR "couldn't open a display\n" );
@@ -162,9 +147,7 @@ void R_Free_Video( void )
 	}
 
 	free( vid_rpi.frame );
-	free( vid_rpi.colours );
 	vid_rpi.frame = NULL;
-	vid_rpi.colours = NULL;
 
 	if( ref.dllFuncs.GL_ClearExtensions )
 		ref.dllFuncs.GL_ClearExtensions();
@@ -250,8 +233,10 @@ qboolean SW_CreateBuffer( int width, int height, uint *stride, uint *bpp, uint *
 	vid_rpi.height = height;
 
 	*stride = width;
-	*bpp = 2;
-	*r = *g = *b = 0; // the renderer's own encoding, please
+	*bpp = 4;
+	*r = 0xff0000;
+	*g = 0x00ff00;
+	*b = 0x0000ff;
 
 	VID_StatsLines();
 	rst_loading(); // changing the mode isn't a stutter
@@ -281,7 +266,7 @@ void SW_UnlockBuffer( void )
 	if( cls.state != ca_active && cls.state != ca_disconnected )
 		rst_loading();
 
-	rv_present16( vid_rpi.frame );
+	rv_present( vid_rpi.frame );
 	rst_frame();
 	vid_rpi.shown++;
 }

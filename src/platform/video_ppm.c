@@ -37,7 +37,7 @@ static struct {
     long long stat_start_ns;
     int buffered;               /* frames go through present_queue */
     rs_fit fit;
-    const uint32_t *lut16;
+    int true_colour;
     const uint32_t *ov;
     int ow, oh;
 } P;
@@ -73,8 +73,8 @@ int rv_init(const rv_config *cfg)
     P.every = (e = getenv("RHL_FAKE_EVERY")) ? atoi(e) : 0;
     P.vsync_hz = (e = getenv("RHL_FAKE_VSYNC_HZ")) ? atoi(e) : 0;
     P.stats = (e = getenv("RHL_FAKE_STATS")) ? atoi(e) : 0;
-    P.lut16 = cfg->lut16;
-    P.prev = calloc((size_t)cfg->src_w * cfg->src_h, P.lut16 ? 2 : 1);
+    P.true_colour = cfg->true_colour;
+    P.prev = calloc((size_t)cfg->src_w * cfg->src_h, P.true_colour ? 4 : 1);
     P.remaining = (e = getenv("RHL_FAKE_COUNT")) ? atoi(e) : 1;
     if (P.remaining < 1)
         P.remaining = 1;
@@ -90,7 +90,7 @@ int rv_init(const rv_config *cfg)
     if (cfg->buffered) {
         int n = rs_bands_from_env();
         rs_set_bands(&P.sc, n > 1 ? n - 1 : 1);
-        P.buffered = pq_start(show_frame, cfg->src_w, cfg->src_h, P.lut16 ? 2 : 1) == 0;
+        P.buffered = pq_start(show_frame, cfg->src_w, cfg->src_h, P.true_colour ? 4 : 1) == 0;
     } else
         rs_set_bands(&P.sc, rs_bands_from_env());
     if (P.buffered)
@@ -157,15 +157,15 @@ static void output_frame(void);
 
 static void blit(const uint8_t *src, const uint32_t pal[256])
 {
-    if (P.lut16)
-        rs_blit16(&P.sc, P.fb, (size_t)P.sc.phys_w * 4, (const uint16_t *)(const void *)src, P.lut16);
+    if (P.true_colour)
+        rs_blit32(&P.sc, P.fb, (size_t)P.sc.phys_w * 4, (const uint32_t *)(const void *)src);
     else
         rs_blit(&P.sc, P.fb, (size_t)P.sc.phys_w * 4, src, pal);
 }
 
-void rv_present(const uint8_t *src)
+void rv_present(const void *src)
 {
-    size_t n = (size_t)P.sc.src_w * P.sc.src_h * (P.lut16 ? 2 : 1);
+    size_t n = (size_t)P.sc.src_w * P.sc.src_h * (P.true_colour ? 4 : 1);
 
     if (P.stats && P.prev) {
         long long t = now_ns();
@@ -202,12 +202,6 @@ static void show_frame(const uint8_t *src, const uint32_t pal[256],
     rs_set_overlay(&P.sc, ov, ow, oh);
     blit(src, pal);
     output_frame();
-}
-
-void rv_present16(const uint16_t *src)
-{
-    if (P.lut16)
-        rv_present((const uint8_t *)src);
 }
 
 void rv_present32(const uint32_t *src)
@@ -295,10 +289,10 @@ int rv_resize(int src_w, int src_h, int fit)
     P.ov = NULL;
     rs_set_bands(&P.sc, bands);
     free(P.prev);
-    P.prev = calloc((size_t)src_w * src_h, P.lut16 ? 2 : 1);
+    P.prev = calloc((size_t)src_w * src_h, P.true_colour ? 4 : 1);
     rs_clear(&P.sc, P.fb, (size_t)P.sc.phys_w * 4, 0xff000000u);
     if (buffered)
-        P.buffered = pq_start(show_frame, src_w, src_h, P.lut16 ? 2 : 1) == 0;
+        P.buffered = pq_start(show_frame, src_w, src_h, P.true_colour ? 4 : 1) == 0;
     return 0;
 }
 

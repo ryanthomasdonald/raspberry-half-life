@@ -71,6 +71,12 @@ file_t *FS_OpenReadFile( const char *filename, const char *mode, qboolean gamedi
 {
 	char netpath[MAX_SYSPATH];
 	int pack_ind;
+
+#if XASH_RPI
+	if( CG_Scratch( filename, netpath, sizeof( netpath )))
+		return FS_SysOpen( netpath, mode );
+#endif // XASH_RPI
+
 	searchpath_t *search = FS_FindFile( filename, &pack_ind, netpath, sizeof( netpath ), gamedironly ? FS_GAMEDIRONLY_SEARCH_FLAGS : 0 );
 
 	// not found?
@@ -107,16 +113,33 @@ file_t *FS_Open( const char *filepath, const char *mode, qboolean gamedironly )
 	{
 		char real_path[MAX_SYSPATH];
 
+#if XASH_RPI
+		if( CG_Scratch( filepath, real_path, sizeof( real_path )))
+			return FS_SysOpen( real_path, mode );
+#endif // XASH_RPI
+
 		// open the file on disk directly
 		if( !FS_FixFileCase( fs_writepath->dir, filepath, real_path, sizeof( real_path ), true ))
 			return NULL;
 
 #if XASH_RPI
-		CG_Begin(); // (FS_SysOpen's own keeps the card writable until the file is closed)
-		FS_CreatePath( real_path );
-		file_t *file = FS_SysOpen( real_path, mode );
-		CG_End();
-		return file;
+		// create directories up to the file, if there is a need
+		char *slash = Q_strrchr( real_path, '/' );
+		qboolean have_dir = true;
+
+		if( slash )
+		{
+			*slash = 0;
+			have_dir = access( real_path, F_OK ) == 0;
+			*slash = '/';
+		}
+		if( !have_dir )
+		{
+			CG_Begin();
+			FS_CreatePath( real_path );
+			CG_End();
+		}
+		return FS_SysOpen( real_path, mode );
 #else // !XASH_RPI
 		FS_CreatePath( real_path ); // Create directories up to the file
 
@@ -142,11 +165,11 @@ int FS_Close( file_t *file )
 	FS_BackupFileName( file, NULL, 0 );
 
 #if XASH_RPI
-	if( file->write_temp )
+	if( file->write_path )
 	{
-		if( !CG_Commit( file->handle, file->write_temp, file->write_path, !file->write_failed ))
+		if( file->write_failed )
 			Con_Printf( S_ERROR "couldn't write %s: the old file, if any, is kept\n", file->write_path );
-		free( file->write_temp );
+		CG_CloseWrite( file->handle, file->write_path, !file->write_failed );
 		free( file->write_path );
 		file->handle = -1;
 	}
@@ -879,6 +902,13 @@ Look for a file in the packages and in the filesystem
 */
 int GAME_EXPORT FS_FileExists( const char *filename, int gamedironly )
 {
+#if XASH_RPI
+	char scratch[MAX_SYSPATH];
+
+	if( CG_Scratch( filename, scratch, sizeof( scratch )))
+		return access( scratch, F_OK ) == 0;
+#endif // XASH_RPI
+
 	return FS_FindFile( filename, NULL, NULL, 0, gamedironly ? FS_GAMEDIRONLY_SEARCH_FLAGS : 0 ) != NULL;
 }
 
@@ -969,6 +999,12 @@ int FS_FileTime( const char *filename, qboolean gamedironly )
 {
 	char netpath[MAX_SYSPATH];
 	int pack_ind;
+
+#if XASH_RPI
+	if( CG_Scratch( filename, netpath, sizeof( netpath )))
+		return FS_SysFileTime( netpath );
+#endif // XASH_RPI
+
 	searchpath_t *search = FS_FindFile( filename, &pack_ind, netpath, sizeof( netpath ), gamedironly ? FS_GAMEDIRONLY_SEARCH_FLAGS : 0 );
 
 	if( !search )
@@ -1008,6 +1044,10 @@ qboolean FS_Rename( const char *oldname, const char *newname )
 	if( !fs_writepath )
 		return false;
 
+#if XASH_RPI
+	CG_Settle( oldname2 );
+#endif // XASH_RPI
+
 	// file does not exist
 	if( !FS_FixFileCase( fs_writepath->dir, oldname2, oldpath, sizeof( oldpath ), false ))
 		return false;
@@ -1017,11 +1057,10 @@ qboolean FS_Rename( const char *oldname, const char *newname )
 		return false;
 
 #if XASH_RPI
-	CG_Begin();
-	ret = rename( oldpath, newpath );
-	const int rename_errno = errno;
-	CG_End();
-	errno = rename_errno;
+	if( access( oldpath, F_OK ) != 0 )
+		return false;
+	CG_Rename( oldpath, newpath );
+	ret = 0;
 #else // !XASH_RPI
 	ret = rename( oldpath, newpath );
 #endif // !XASH_RPI
@@ -1057,6 +1096,15 @@ qboolean GAME_EXPORT FS_Delete( const char *path )
 	Q_strncpy( path2, path, sizeof( path2 ));
 	COM_FixSlashes( path2 );
 
+#if XASH_RPI
+	if( CG_Scratch( path2, real_path, sizeof( real_path )))
+	{
+		unlink( real_path );
+		return true;
+	}
+	CG_Settle( path2 );
+#endif // XASH_RPI
+
 	if( !FS_FixFileCase( fs_writepath->dir, path2, real_path, sizeof( real_path ), true ))
 		return true;
 
@@ -1064,11 +1112,8 @@ qboolean GAME_EXPORT FS_Delete( const char *path )
 	if( access( real_path, F_OK ) != 0 )
 		return true; // nothing to delete: leave the card alone
 
-	CG_Begin();
-	ret = remove( real_path );
-	const int remove_errno = errno;
-	CG_End();
-	errno = remove_errno;
+	CG_Delete( real_path );
+	ret = 0;
 #else // !XASH_RPI
 	ret = remove( real_path );
 #endif // !XASH_RPI

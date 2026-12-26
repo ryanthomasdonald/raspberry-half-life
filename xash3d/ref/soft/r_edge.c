@@ -740,8 +740,10 @@ D_FlatFillSurface
 Simple single color fill with no texture mapping
 ==============
 */
-static void D_FlatFillSurface( surf_t *surf, int color )
+static void D_FlatFillSurface( surf_t *surf, uint color565 )
 {
+	const pixel_t color = PIXEL_RGB(( color565 >> 11 & 31 ) * 255 / 31, ( color565 >> 5 & 63 ) * 255 / 63, ( color565 & 31 ) * 255 / 31 );
+
 	for( espan_t *span = surf->spans; span; span = span->pnext )
 	{
 		pixel_t *pdest = d_viewbuffer + r_screenwidth * span->v;
@@ -966,9 +968,7 @@ static void D_AlphaSurf( surf_t *s )
 	else
 		miplevel = 0;
 
-	int alpha = RI.currententity->curstate.renderamt * 7 / 255;
-	if( alpha <= 0 && RI.currententity->curstate.renderamt > 0 )
-		alpha = 1;
+	const int alpha = RI.currententity->curstate.renderamt;
 
 	if( s->flags & SURF_DRAWTURB )
 	{
