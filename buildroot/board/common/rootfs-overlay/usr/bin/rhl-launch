@@ -116,11 +116,12 @@ for f in halflife.wad gfx.wad liblist.gam maps/c0a0.bsp; do
 done
 
 # Left by a power cut in the middle of a save: the old save is still whole.
-if ls "$GAME_DIR"/valve/*.rhltmp "$GAME_DIR"/valve/save/*.rhltmp >/dev/null 2>&1; then
+for f in "$GAME_DIR"/valve/*.rhltmp "$GAME_DIR"/valve/save/*.rhltmp; do
+	[ -e "$f" ] || continue		# (a pattern that matched nothing)
 	boot_rw rw
-	rm -f "$GAME_DIR"/valve/*.rhltmp "$GAME_DIR"/valve/save/*.rhltmp
+	rm -f "$f"
 	boot_rw ro
-fi
+done
 
 cpu_governor "${RHL_CPU_GOVERNOR:-performance}"
 blank
