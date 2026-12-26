@@ -1,0 +1,8 @@
+config BR2_PACKAGE_RHL_GAMECODE
+	bool "rhl-gamecode"
+	depends on BR2_INSTALL_LIBSTDCPP
+	help
+	  Half-Life's game code (weapons, monsters, HUD) for 64-bit ARM,
+	  built from Valve's Half-Life SDK as maintained by FWGS
+	  (hlsdk-portable). Covered by Valve's Half-Life 1 SDK licence,
+	  not the GPL: free to use and share, never to sell.

@@ -1,0 +1,5 @@
+menu "Raspberry Half-Life"
+source "$BR2_EXTERNAL_RASPBERRY_HALF_LIFE_PATH/package/rhl-engine/Config.in"
+source "$BR2_EXTERNAL_RASPBERRY_HALF_LIFE_PATH/package/rhl-gamecode/Config.in"
+source "$BR2_EXTERNAL_RASPBERRY_HALF_LIFE_PATH/package/rhl-pi4-firmware/Config.in"
+endmenu

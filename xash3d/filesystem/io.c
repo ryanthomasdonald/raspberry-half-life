@@ -35,6 +35,10 @@ GNU General Public License for more details.
 #include "crclib.h"
 #include "filesystem.h"
 #include "filesystem_internal.h"
+#if XASH_RPI
+#include <unistd.h>
+#include "cardguard.h"
+#endif
 #include "common/com_strings.h"
 
 #define FILE_COPY_SIZE		(1024 * 1024)
@@ -107,9 +111,17 @@ file_t *FS_Open( const char *filepath, const char *mode, qboolean gamedironly )
 		if( !FS_FixFileCase( fs_writepath->dir, filepath, real_path, sizeof( real_path ), true ))
 			return NULL;
 
+#if XASH_RPI
+		CG_Begin(); // (FS_SysOpen's own keeps the card writable until the file is closed)
+		FS_CreatePath( real_path );
+		file_t *file = FS_SysOpen( real_path, mode );
+		CG_End();
+		return file;
+#else // !XASH_RPI
 		FS_CreatePath( real_path ); // Create directories up to the file
 
 		return FS_SysOpen( real_path, mode );
+#endif // !XASH_RPI
 	}
 
 	// else, we look at the various search paths and open the file in read-only mode
@@ -129,11 +141,27 @@ int FS_Close( file_t *file )
 
 	FS_BackupFileName( file, NULL, 0 );
 
+#if XASH_RPI
+	if( file->write_temp )
+	{
+		if( !CG_Commit( file->handle, file->write_temp, file->write_path, !file->write_failed ))
+			Con_Printf( S_ERROR "couldn't write %s: the old file, if any, is kept\n", file->write_path );
+		free( file->write_temp );
+		free( file->write_path );
+		file->handle = -1;
+	}
+#endif // XASH_RPI
+
 	if( file->handle >= 0 )
 	{
 		if( close( file->handle ))
 			return EOF;
 	}
+
+#if XASH_RPI
+	if( file->write_guard )
+		CG_End();
+#endif // XASH_RPI
 
 	if( file->ztk )
 	{
@@ -197,6 +225,11 @@ fs_offset_t FS_Write( file_t *file, const void *data, size_t datasize )
 
 	if( file->real_length < file->position )
 		file->real_length = file->position;
+
+#if XASH_RPI
+	if( result != (fs_offset_t)datasize )
+		file->write_failed = true;
+#endif // XASH_RPI
 
 	if( result < 0 )
 		return 0;
@@ -433,7 +466,14 @@ int FS_VPrintf( file_t *file, const char *format, va_list ap )
 		buff_size *= 2;
 	}
 
+#if XASH_RPI
+	const int wanted = len;
 	len = write( file->handle, tempbuff, len );
+	if( len != wanted )
+		file->write_failed = true;
+#else // !XASH_RPI
+	len = write( file->handle, tempbuff, len );
+#endif // !XASH_RPI
 	Mem_Free( tempbuff );
 
 	return len;
@@ -976,7 +1016,15 @@ qboolean FS_Rename( const char *oldname, const char *newname )
 	if( !FS_FixFileCase( fs_writepath->dir, newname2, newpath, sizeof( newpath ), true ))
 		return false;
 
+#if XASH_RPI
+	CG_Begin();
 	ret = rename( oldpath, newpath );
+	const int rename_errno = errno;
+	CG_End();
+	errno = rename_errno;
+#else // !XASH_RPI
+	ret = rename( oldpath, newpath );
+#endif // !XASH_RPI
 	if( ret < 0 )
 	{
 		Con_Printf( "%s: failed to rename file %s (%s) to %s (%s): %s\n",
@@ -1012,7 +1060,18 @@ qboolean GAME_EXPORT FS_Delete( const char *path )
 	if( !FS_FixFileCase( fs_writepath->dir, path2, real_path, sizeof( real_path ), true ))
 		return true;
 
+#if XASH_RPI
+	if( access( real_path, F_OK ) != 0 )
+		return true; // nothing to delete: leave the card alone
+
+	CG_Begin();
 	ret = remove( real_path );
+	const int remove_errno = errno;
+	CG_End();
+	errno = remove_errno;
+#else // !XASH_RPI
+	ret = remove( real_path );
+#endif // !XASH_RPI
 	if( ret < 0 && errno != ENOENT )
 	{
 		Con_Printf( "%s: failed to delete file %s (%s): %s\n", __func__, real_path, path, strerror( errno ));
@@ -1093,7 +1152,13 @@ qboolean FS_FileCopy( file_t *pOutput, file_t *pInput, int fileSize )
 		}
 
 		if( fileSize <= 0 )
+		{
+#if XASH_RPI
+			if( !done )
+				pOutput->write_failed = true;
+#endif // XASH_RPI
 			return done;
+		}
 	}
 #endif
 

@@ -108,6 +108,7 @@ typedef struct
 	qboolean     is2d;
 	float        offset2d[2];
 	byte         alpha;
+	byte         rgba[4];                           // color and alpha as they were given
 
 	// maybe compute colormask for minor byte?
 	int          rendermode;

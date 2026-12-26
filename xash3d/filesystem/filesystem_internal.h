@@ -62,6 +62,10 @@ struct file_s
 	fs_offset_t  position;    // current position in the file
 	fs_offset_t  offset;      // offset into the package (0 if external file)
 	uint32_t     flags;
+#if XASH_RPI
+	char         *write_temp, *write_path; // cardguard.h: written under the first name, then renamed to the second
+	qboolean     write_guard, write_failed;
+#endif
 	ztoolkit_t   *ztk; // if not NULL, all read functions must go through decompression
 
 	// contents buffer

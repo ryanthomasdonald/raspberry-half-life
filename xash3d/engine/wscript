@@ -125,6 +125,10 @@ def configure(conf):
 		elif conf.env.DEST_OS == 'ps4':
 			# no SDL, video, sound and input are in platform/ps4
 			conf.env.LIB_PS4CLIENT_SYS = ['SceImeDialog', 'SceCommonDialog', 'SceAudioIn', 'SceAudioOut', 'ScePad', 'SceUserService', 'SceSysmodule', 'SceKeyboard', 'SceMouse']
+		elif conf.env.RPI:
+			if conf.env.RPI == 'drm':
+				conf.check_cfg(package='libdrm', uselib_store='DRM', args='--cflags --libs')
+				conf.check_cfg(package='alsa', uselib_store='ASOUND', args='--cflags --libs')
 		elif conf.env.DEST_OS == 'linux' and conf.options.FBDEV_SW:
 			conf.check_cc(lib='asound')
 		elif conf.options.SDL12: # TODO: move to sdl2.py
@@ -293,6 +297,14 @@ def build(bld):
 			libs += ['SDL%d' % bld.env.XASH_SDL]
 			source += bld.path.ant_glob(['platform/sdl%d/*.c' % bld.env.XASH_SDL])
 			defines += ['XASH_SDL=%d' % bld.env.XASH_SDL]
+
+		# src/platform, through a link in the source tree
+		if bld.env.RPI:
+			hw = 'platform/rpi/hw/%s.c'
+			backends = ['video_drm', 'audio_alsa'] if bld.env.RPI == 'drm' else ['video_ppm', 'audio_wav']
+			source += bld.path.ant_glob('platform/rpi/*.c')
+			source += [bld.path.find_node(hw % i) for i in ['scale', 'present_queue', 'input_evdev', 'mixer', 'stats'] + backends]
+			libs += ['DRM']
 
 		# GPU device for the OpenGL layer in ref_gl, see ref/gl/gnm_shim
 		if bld.env.DEST_OS == 'ps4':

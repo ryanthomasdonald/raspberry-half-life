@@ -1,0 +1,11 @@
+/.buildroot/
+/output-*/
+/build-pc/
+
+# Half-Life's files are Valve's: never commit them. (Bring your own copy.)
+/valve/
+/Half-Life/
+*.bsp
+*.wad
+*.WAD
+*.pak

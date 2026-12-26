@@ -38,6 +38,9 @@ GNU General Public License for more details.
 #include "tests.h"
 #include "library.h"
 #include "platform/platform.h"
+#if XASH_RPI
+#include "platform/rpi/hw/stats.h"
+#endif
 
 host_parm_t host;	// host parms
 static jmp_buf return_from_main_buf;
@@ -670,8 +673,18 @@ void Host_Frame( double time )
 	Host_InputFrame ();  // input frame
 	Host_ClientBegin (); // begin client
 	Host_GetCommands (); // dedicated in
+#if XASH_RPI
+	// for the stats: the game's logic, then drawing and presenting
+	const double t_logic = Platform_DoubleTime();
+	Host_ServerFrame (); // server frame
+	const double t_draw = Platform_DoubleTime();
+	Host_ClientFrame (); // client frame
+	rst_add_logic( t_draw - t_logic );
+	rst_add_display( Platform_DoubleTime() - t_draw );
+#else // !XASH_RPI
 	Host_ServerFrame (); // server frame
 	Host_ClientFrame (); // client frame
+#endif // !XASH_RPI
 	HTTP_Run();			 // both server and client
 	XRcon_Frame();
 
@@ -1117,7 +1130,7 @@ static void Host_InitCommon( int argc, char **argv, const char *progname, qboole
 		Host_RunTests( 0 );
 #endif
 
-#if XASH_DEDICATED
+#if XASH_DEDICATED || XASH_RPI // (the Pi is told to shut down: leave properly, with the settings saved)
 	Platform_SetupSigtermHandling();
 #endif
 	Platform_Init( Host_IsDedicated( ) || developer >= DEV_EXTENDED );

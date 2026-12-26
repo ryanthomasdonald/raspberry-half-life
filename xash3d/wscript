@@ -194,6 +194,9 @@ def options(opt):
 	grp.add_option('--enable-tui', action = 'store_true', dest = 'ENABLE_TUI', default = False,
 		help = 'enable TUI main menu [default: %(default)s]')
 
+	grp.add_option('--enable-rpi', action = 'store', dest = 'RPI', default = None, metavar = 'drm|ppm',
+		help = 'Raspberry Half-Life: software-only engine on src/platform, for the Pi (drm) or for tests on a PC (ppm)')
+
 	grp.add_option('--gamedir', action = 'store', dest = 'GAMEDIR', default = 'valve',
 		help = 'engine default (base) game directory [default: %(default)s]')
 
@@ -347,6 +350,14 @@ def configure(conf):
 
 	if conf.options.PS4:
 		conf.load('ps4')
+
+	if conf.options.RPI:
+		if conf.options.RPI not in ['drm', 'ppm']:
+			conf.fatal('--enable-rpi is drm or ppm')
+		conf.env.RPI = conf.options.RPI
+		conf.env.append_unique('DEFINES', 'XASH_RPI=1')
+		conf.options.SOFT = True
+		conf.options.GL = False
 
 	# HACKHACK: override msvc DEST_CPU value by something that we understand
 	if conf.env.DEST_CPU == 'amd64':

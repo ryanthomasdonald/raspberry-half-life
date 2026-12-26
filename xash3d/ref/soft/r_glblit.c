@@ -11,6 +11,7 @@ struct swblit_s
 	void     (*pUnlockBuffer)( void );
 	qboolean (*pCreateBuffer)( int width, int height, uint *stride, uint *bpp, uint *r, uint *g, uint *b );
 	uint     rotate;
+	qboolean raw; // the platform takes our own pixel encoding
 	qboolean gl1;
 } swblit;
 
@@ -563,6 +564,16 @@ static qboolean R_AllocScreen( void )
 				   &swblit.rmask, &swblit.gmask, &swblit.bmask ))
 		return false;
 
+	// no colour masks: the platform wants the frame in our own encoding
+	// (the 565 table is still for screenshots)
+	swblit.raw = !swblit.rmask && !swblit.gmask && !swblit.bmask;
+	if( swblit.raw )
+	{
+		swblit.rmask = MASK( 5 ) << ( 6 + 5 );
+		swblit.gmask = MASK( 6 ) << 5;
+		swblit.bmask = MASK( 5 );
+	}
+
 	R_BuildScreenMap();
 	vid.width = gpGlobals->width;
 	vid.height = gpGlobals->height;
@@ -589,6 +600,16 @@ void R_BlitScreen( void )
 		gEngfuncs.Con_Printf( "pre allocscrn\n" );
 		R_AllocScreen();
 		gEngfuncs.Con_Printf( "post allocscrn\n" );
+		return;
+	}
+	if( swblit.raw )
+	{
+		pixel_t *dst = buffer;
+
+		for( int v = 0; v < vid.height; v++ )
+			memcpy( dst + v * swblit.stride, vid.buffer + v * vid.rowbytes, vid.width * sizeof( pixel_t ));
+
+		swblit.pUnlockBuffer();
 		return;
 	}
 	// return;

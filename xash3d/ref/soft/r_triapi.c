@@ -98,6 +98,11 @@ void GAME_EXPORT _TriColor4f( float rr, float gg, float bb, float aa )
 	if( !vid.is2d && vid.rendermode == kRenderNormal )
 		return;
 
+	const float rgba[4] = { rr, gg, bb, aa };
+
+	for( int i = 0; i < 4; i++ )
+		vid.rgba[i] = bound( 0.0f, rgba[i], 1.0f ) * 255.0f + 0.5f;
+
 	vid.alpha = aa * 7;
 	if( vid.alpha > 7 )
 		vid.alpha = 7;

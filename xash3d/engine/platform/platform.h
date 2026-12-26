@@ -365,7 +365,7 @@ void Platform_SetClipboardText( const char *buffer );
 static inline void Platform_PreCreateMove( void ) { }
 static inline int Platform_GetClipboardText( char *buffer, size_t size ) { return 0; }
 static inline void Platform_SetClipboardText( const char *buffer ) { }
-#if XASH_PS4 // platform/ps4/kbm_ps4.c
+#if XASH_PS4 || XASH_RPI // platform/ps4/kbm_ps4.c, platform/rpi/in_rpi.c
 void Platform_SetCursorType( VGUI_DefaultCursor type );
 void GAME_EXPORT Platform_GetMousePos( int *x, int *y );
 void GAME_EXPORT Platform_SetMousePos( int x, int y );
@@ -385,7 +385,7 @@ static inline void GAME_EXPORT Platform_GetMousePos( int *x, int *y )
 #endif // XASH_SDL
 
 // the platform without a cursor of its own draws it after everything else
-#if XASH_PS4
+#if XASH_PS4 || XASH_RPI
 void Platform_DrawCursor( void );
 #else
 static inline void Platform_DrawCursor( void ) { }
@@ -401,7 +401,7 @@ static inline qboolean Platform_MouseConnected( void ) { return true; }
 #if XASH_SDL || XASH_DOS
 void Platform_RunEvents( void );
 void Platform_MouseMove( float *x, float *y );
-#elif XASH_PS4 // the gamepad, keyboard and mouse are polled in Platform_RunEvents
+#elif XASH_PS4 || XASH_RPI // the gamepad, keyboard and mouse are polled in Platform_RunEvents
 void Platform_RunEvents( void );
 void Platform_MouseMove( float *x, float *y );
 #else
@@ -415,7 +415,7 @@ static inline void Platform_MouseMove( float *x, float *y )
 
 // rect is the area where the text is edited, in render coordinates, so the platform
 // might keep it visible when it shows the on-screen keyboard over the game
-#if XASH_SDL >= 2 || XASH_PSVITA || XASH_DOS || XASH_USE_EVDEV || XASH_PS4
+#if XASH_SDL >= 2 || XASH_PSVITA || XASH_DOS || XASH_USE_EVDEV || XASH_PS4 || XASH_RPI
 void Platform_EnableTextInput( qboolean enable, int x, int y, int w, int h );
 #else
 static inline void Platform_EnableTextInput( qboolean enable, int x, int y, int w, int h ) { }
@@ -439,7 +439,11 @@ key_modifier_t Platform_GetKeyModifiers( void );
 static inline int Platform_JoyInit( void ) { return 0; }
 static inline void Platform_JoyShutdown( void ) { }
 static inline void Platform_CalibrateGamepadGyro( void ) { }
+#if XASH_RPI
+key_modifier_t Platform_GetKeyModifiers( void );
+#else
 static inline key_modifier_t Platform_GetKeyModifiers( void ) { return KeyModifier_None; }
+#endif
 #endif
 
 static inline void Platform_SetTimer( float time )

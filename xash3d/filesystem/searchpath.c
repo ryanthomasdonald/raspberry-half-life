@@ -23,6 +23,10 @@ GNU General Public License for more details.
 #include "crtlib.h"
 #include "filesystem.h"
 #include "filesystem_internal.h"
+#if XASH_RPI
+#include <unistd.h>
+#include "cardguard.h"
+#endif
 #include "common/com_strings.h"
 #include "library_suffix.h"
 
@@ -519,7 +523,16 @@ void FS_LoadGameInfo( uint32_t flags, const char *language )
 		// ensure we have directory in rwdir
 		char buf[MAX_SYSPATH + MAX_QPATH + 2]; // and have plenty of space
 		Q_snprintf( buf, sizeof( buf ), "%s/%s/", fs_rootdir, FI.GameInfo->gamefolder );
+#if XASH_RPI
+		if( access( buf, F_OK ) != 0 )
+		{
+			CG_Begin();
+			FS_CreatePath( buf );
+			CG_End();
+		}
+#else // !XASH_RPI
 		FS_CreatePath( buf );
+#endif // !XASH_RPI
 	}
 
 	FS_Rescan( flags, language ); // create new filesystem
@@ -741,6 +754,10 @@ FS_Shutdown
 */
 void FS_ShutdownStdio( void )
 {
+#if XASH_RPI
+	CG_Shutdown();
+#endif // XASH_RPI
+
 	// release gamedirs
 	for( int i = 0; i < FI.numgames; i++ )
 	{

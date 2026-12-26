@@ -34,6 +34,10 @@ SETUP BACKENDS DEFINITIONS
 		#define XASH_VIDEO     VIDEO_SDL
 		#define XASH_INPUT     INPUT_SDL
 		#define XASH_SOUND     SOUND_SDL
+	#elif XASH_RPI // Raspberry Half-Life: engine/platform/rpi, on src/platform
+		#define XASH_VIDEO     VIDEO_RPI
+		#define XASH_INPUT     INPUT_RPI
+		#define XASH_SOUND     SOUND_RPI
 	#elif XASH_LINUX // we are building for Linux without SDL, only framebuffer is supported for now
 		#define XASH_VIDEO     VIDEO_FBDEV
 		#define XASH_INPUT     INPUT_EVDEV

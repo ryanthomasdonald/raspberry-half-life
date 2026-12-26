@@ -1566,7 +1566,7 @@ static void R_StudioSetupSkin( studiohdr_t *ptexturehdr, int index )
 	if( ptexturehdr == NULL )
 		return;
 
-	numtextures = ptexturehdr->numtextures;
+	int numtextures = ptexturehdr->numtextures;
 
 	// NOTE: user may ignore to call StudioRemapColors and remap_info will be unavailable
 	if( m_fDoRemap )

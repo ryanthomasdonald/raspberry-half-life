@@ -1,0 +1,10 @@
+config BR2_PACKAGE_RHL_ENGINE
+	bool "rhl-engine"
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	depends on BR2_INSTALL_LIBSTDCPP
+	select BR2_PACKAGE_LIBDRM
+	select BR2_PACKAGE_ALSA_LIB
+	help
+	  The Xash3D FWGS engine (xash3d/) with its software renderer, on
+	  this repository's own hardware layer (src/platform): DRM/KMS,
+	  evdev and ALSA. No X11, Wayland, SDL or OpenGL.
