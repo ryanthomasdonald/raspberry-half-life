@@ -19,6 +19,10 @@ RHL_ENGINE_LICENSE = GPL-3.0+
 RHL_ENGINE_LICENSE_FILES = COPYING
 RHL_ENGINE_DEPENDENCIES = libdrm alsa-lib host-pkgconf host-python3
 
+# (the link, which would get in the way of the files copied over it)
+RHL_ENGINE_OVERRIDE_SRCDIR_RSYNC_EXCLUSIONS = \
+	--exclude=/engine/platform/rpi/hw --exclude=/build
+
 # The hardware layer is a link in the repository: bring in the real files.
 # (And build outputs of the source folder, if any, out of the way.)
 define RHL_ENGINE_COPY_PLATFORM
