@@ -88,6 +88,23 @@ cpu_governor() {
 	done
 }
 
+# What went wrong, for reading on a PC: rhl-log.txt on the HALFLIFE drive.
+save_log() {
+	boot_rw rw
+	{
+		echo "=== $(cat /etc/rhl-version 2>/dev/null): status $1, $(cut -d' ' -f1 /proc/uptime) s after power-on"
+		tr -d '\0' < /proc/device-tree/model 2>/dev/null; echo
+		echo "=== display"
+		echo "gpu: $(tr -d '\0' < /proc/device-tree/gpu/status 2>/dev/null)"
+		ls -l /dev/dri 2>&1
+		for c in /sys/class/drm/card*-*/status; do [ -e "$c" ] && echo "$c: $(cat "$c")"; done
+		echo "=== modules"; lsmod
+		echo "=== game"; cat /tmp/rhl.log
+		echo "=== kernel"; dmesg
+	} > /boot/rhl-log.txt.tmp 2>&1 && sync && mv -f /boot/rhl-log.txt.tmp /boot/rhl-log.txt
+	boot_rw ro
+}
+
 no_game() {
 	say "RASPBERRY HALF-LIFE: NO GAME FOUND" "" \
 	    "Your Half-Life isn't on the card yet." "" \
@@ -137,6 +154,12 @@ printf '\033[?25h' > /dev/tty1 2>/dev/null
 if [ $status -ne 0 ]; then
 	echo "rhl-launch: the game exited with status $status:" >&2
 	tail -n 20 /tmp/rhl.log >&2
+	# (the first failure since power-on is the one worth keeping)
+	if [ ! -e /tmp/rhl-log-saved ]; then
+		touch /tmp/rhl-log-saved
+		save_log $status
+		echo "rhl-launch: the full log is in rhl-log.txt on the HALFLIFE drive" >&2
+	fi
 	sleep 10
 elif [ ! -e /etc/rhl-release ]; then
 	# (not on a release image: it has no login; init restarts the launcher)
