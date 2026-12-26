@@ -1,0 +1,13 @@
+#!/bin/sh
+# rhl-coldplug - load the drivers of every device that is already there
+# (devices that turn up later are mdev's job).
+#
+# Buildroot's own way was "find ... | xargs sort -u | ... modprobe". A device
+# that disappears between the find and the sort (a Logitech mouse does, 2 s
+# after power-on, when its own driver takes over from the generic one) makes
+# sort give up without printing anything: no driver at all was loaded, and
+# there was no display. cat skips what is gone and carries on.
+SYS="${1:-/sys/}"
+find "$SYS" -name modalias -print0 2>/dev/null | xargs -0 cat 2>/dev/null | \
+	sort -u | tr '\n' '\0' | xargs -0 ${MODPROBE:-modprobe -abq}
+exit 0

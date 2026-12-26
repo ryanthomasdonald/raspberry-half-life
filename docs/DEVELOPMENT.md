@@ -6,8 +6,9 @@ they are, and the traps already found. The user-facing overview is in
 
 ## Where things stand
 
-The Pi 4 port runs on a PC build of the same code; the first image has **not
-been run on a Pi yet**. Then the Pi 5 (Raspberry DOOM's pi5 defconfig and
+The Pi 4 port runs on a PC build of the same code. The first image booted on a
+Pi 4 but found no display (see the first trap below); the second fixes that and
+is **waiting for its test**. Then the Pi 5 (Raspberry DOOM's pi5 defconfig and
 board files), and Opposing Force and Blue Shift.
 
 ### On the first Pi boot, check
@@ -65,6 +66,19 @@ Worth offering upstream.
 
 ## Traps already hit (don't repeat them)
 
+* **Drivers all missing, "no display driver is loaded"** (first Pi boot,
+  2026-12-26). Buildroot's `S10mdev` loads the drivers with `find | xargs sort
+  -u | modprobe`; BusyBox's `sort` prints nothing if a file is gone, and the
+  user's Logitech mouse re-registers itself (`hid_logitech_hidpp`) at that very
+  moment, 2 s after power-on. Nothing was loaded: no vc4, no `i2c_brcmstb`
+  (vc4's HDMI waits for it: loading vc4 alone isn't enough). A race: DOOM and
+  Quake have the same script and have been lucky. Fixed with our own `S10mdev`
+  and `rhl-coldplug`; the launcher runs it again after 3 s without a display.
+* **The emulator boots the real image**: `qemu-system-aarch64 -M raspi3b` with
+  the kernel's `bcm2710-rpi-3-b.dtb`, `-drive if=sd` (the image padded to 4
+  GiB), `console=ttyAMA0,115200 dwc_otg.fiq_enable=0
+  dwc_otg.fiq_fsm_enable=0`. No display, but init, drivers, the launcher and
+  writing to the FAT partition all run.
 * **The tram isn't missing.** At the start of c0a0 you look out of its front
   window, 25 units away: no part of the tram is in view. Turn around.
 * **`+commands` run too early for tests**: use `RHL_TEST_COMMANDS`
