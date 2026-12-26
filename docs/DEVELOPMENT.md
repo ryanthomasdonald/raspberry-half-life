@@ -1,0 +1,95 @@
+# Raspberry Half-Life: development notes
+
+The working memory of the project: where things stand, why they are the way
+they are, and the traps already found. The user-facing overview is in
+`README.md`.
+
+## Where things stand
+
+The Pi 4 port runs on a PC build of the same code; the first image has **not
+been run on a Pi yet**. Then the Pi 5 (Raspberry DOOM's pi5 defconfig and
+board files), and Opposing Force and Blue Shift.
+
+### On the first Pi boot, check
+
+1. The card without a game: the "NO GAME FOUND" screen.
+2. With `valve` copied: the main menu, the mouse cursor, menu sounds and
+   music on the jack.
+3. New game: the tram ride, 800x600 at an exact 2x on 1920x1200, FPS 60 on
+   the stats panel. Note RENDER, SCALE and GAME there, and in: c1a0 (the
+   lobby), c2a5 (Surface Tension), c4a1 (Xen: the slowest on the PC).
+4. Save, load, a level change (is there a pause? each one writes to the
+   card), pull the plug, power on, load.
+5. Uncapped speed: `RHL_VSYNC=0` in rhl.env, or `gl_vsync 0` and `fps_max 0`
+   in the console.
+
+## Key design decisions (and why)
+
+* **Xash3D FWGS + hlsdk-portable.** Half-Life's engine isn't open, and
+  Valve's own builds are x86 only. Xash3D runs the original data, and the SDK
+  builds for arm64.
+* **The engine is vendored, the game code is fetched.** The renderer will
+  change a lot, and diffs against the import commit show it. The SDK's
+  licence isn't the GPL, so it stays out of the repository
+  (`buildroot/package/rhl-gamecode`, pinned).
+* **The user's `valve` folder is used as it is.** `XASH3D_RODIR`
+  (`/usr/share/rhl`) holds our game code (`hl_arm64.so`: the engine adds the
+  suffix, so Valve's `hl.so`/`hl.dll` never get in the way) and the engine's
+  artwork. `XASH3D_BASEDIR` is `/boot/Half-Life`.
+* **The card is read-only except around writes** (`filesystem/cardguard.c`):
+  as in DOOM and Quake, but Half-Life writes in bursts, so it goes back to
+  read-only 0.7 s after the last write, on its own thread. Files are written
+  beside the old one and renamed over it, except the running game's
+  `save/*.HL?` scratch files.
+* **Pixels: 5-6-5 on a curve** (`common/sw_encoding.h`). The scaler looks up
+  every pixel's colour anyway, so the encoding is free to choose: more steps
+  in the dark. Everything that makes or mixes pixels goes through
+  `PIXEL_RGB`, `PIXEL_LIT` and the `BLEND_*` functions in `r_local.h`.
+* **The frame starts right after a vertical blank**: `Platform_RunEvents`
+  waits for the screen, then reads the input. With vsync on, the engine
+  ignores `fps_max`.
+* **Lighting is monochrome**: the renderer averages the lightmap's three
+  colours (Half-Life's own software renderer shows coloured light).
+
+## Upstream bugs fixed
+
+* `r_studio.c`: a missing `int` (the software renderer didn't compile).
+* Light gamma was taken of the sum of the three colours instead of the
+  average: mid-tones too dark.
+* The lowest bit of each colour skipped the lighting: speckles in the dark.
+* Screen fades had 8 opacities and 2 bits of blue: black faded through
+  purple.
+* SIGTERM only quit the dedicated server properly.
+
+Worth offering upstream.
+
+## Traps already hit (don't repeat them)
+
+* **The tram isn't missing.** At the start of c0a0 you look out of its front
+  window, 25 units away: no part of the tram is in view. Turn around.
+* **`+commands` run too early for tests**: use `RHL_TEST_COMMANDS`
+  ("frame:command;...") and `RHL_FAKE_INPUT`.
+* **`struct file_s` is only for the filesystem library**, but `XASH_RPI` must
+  be defined before the subprojects are configured: it is in the top
+  `wscript`.
+* **`PKG_CONFIG` is `PKGCONFIG` to waf.**
+* **Light must stay in 0..31.99** in `BLEND_LM`: below 0 or above wraps
+  around to the other end (white specks). See `LM_LIGHT_MIN`/`MAX`.
+* **The user's config decides the keys**: a test that presses W may well
+  switch weapons.
+
+## Testing without a Pi
+
+* `scripts/pc-build.sh`, `scripts/pc-run.sh`, `scripts/map-sweep.sh`.
+  `RHL_PC_TYPE=sanitize RHL_PC_BUILD=/tmp/asan scripts/pc-build.sh` builds
+  with the address and undefined-behaviour sanitizers.
+* Use a copy of the game folder: settings and saves are written to it.
+
+## Next
+
+* Measure on the Pi 4, then optimise the renderer (it runs on one core; the
+  scaler uses the others).
+* Coloured lighting.
+* Sound: about 0.4% of samples clip in busy scenes; the mix has no headroom.
+* Pi 5 image. Opposing Force and Blue Shift (their game code is on other
+  branches of hlsdk-portable). A boot menu, as Raspberry DOOM's.

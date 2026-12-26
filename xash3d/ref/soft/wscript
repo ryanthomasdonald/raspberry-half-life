@@ -27,5 +27,8 @@ def build(bld):
 		defines  = 'REF_DLL=1',
 		features = 'format',
 		use      = libs,
+		# old code: fixed-point numbers that wrap around, and arrays walked
+		# past their declared size on purpose
+		cflags   = ['-fwrapv', '-fno-strict-aliasing', '-fno-aggressive-loop-optimizations'],
 		install_path = bld.env.LIBDIR
 	)
