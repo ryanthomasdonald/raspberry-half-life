@@ -24,10 +24,8 @@ RHL_ENGINE_OVERRIDE_SRCDIR_RSYNC_EXCLUSIONS = \
 	--exclude=/engine/platform/rpi/hw --exclude=/build
 
 # The hardware layer is a link in the repository: bring in the real files.
-# (And build outputs of the source folder, if any, out of the way.)
 define RHL_ENGINE_COPY_PLATFORM
-	rm -rf $(@D)/engine/platform/rpi/hw $(@D)/build
-	rsync -a $(BR2_EXTERNAL_RASPBERRY_HALF_LIFE_PATH)/../src/platform/ \
+	rsync -a --delete $(BR2_EXTERNAL_RASPBERRY_HALF_LIFE_PATH)/../src/platform/ \
 		$(@D)/engine/platform/rpi/hw/
 	cp $(BR2_EXTERNAL_RASPBERRY_HALF_LIFE_PATH)/../LICENSE $(@D)/COPYING
 endef
