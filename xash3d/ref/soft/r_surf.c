@@ -781,11 +781,11 @@ void R_InitCaches( void )
 	}
 	else
 	{
-		size = SURFCACHE_SIZE_AT_320X240 * 2;
+		size = 16 * 1024 * 1024; // there is plenty: lit surfaces stay when the player turns around
 
 		pix = vid.width * vid.height * 2;
-		if( pix > 64000 )
-			size += ( pix - 64000 ) * 3;
+		if( pix > 1920 * 1200 )
+			size += ( pix - 1920 * 1200 ) * 3;
 	}
 
 	// round up to page size
@@ -831,6 +831,14 @@ void D_FlushCaches( void )
 	sc_base->size = sc_size;
 }
 
+// a block is about to be reused: what is still to be drawn from it comes first
+static void D_SCFree( surfcache_t *c )
+{
+	if( c->batch == r_spanbatch )
+		R_FlushSpans();
+	*c->owner = NULL;
+}
+
 /*
 =================
 D_SCAlloc
@@ -867,7 +875,7 @@ static surfcache_t     *D_SCAlloc( int width, int size )
 // colect and free surfcache_t blocks until the rover block is large enough
 	new = sc_rover;
 	if( sc_rover->owner )
-		*sc_rover->owner = NULL;
+		D_SCFree( sc_rover );
 
 	while( new->size < size )
 	{
@@ -876,7 +884,7 @@ static surfcache_t     *D_SCAlloc( int width, int size )
 		if( !sc_rover )
 			gEngfuncs.Host_Error( "%s: hit the end of memory", __func__ );
 		if( sc_rover->owner )
-			*sc_rover->owner = NULL;
+			D_SCFree( sc_rover );
 
 		new->size += sc_rover->size;
 		new->next = sc_rover->next;
@@ -902,6 +910,7 @@ static surfcache_t     *D_SCAlloc( int width, int size )
 		new->height = ( size - sizeof( *new ) + sizeof( new->data )) / width;
 
 	new->owner = NULL; // should be set properly after return
+	new->batch = 0;
 
 	if( d_roverwrapped )
 	{
@@ -1169,6 +1178,8 @@ surfcache_t *D_CacheSurface( msurface_t *surface, int miplevel )
 		cache->owner = &CACHESPOT( surface )[miplevel];
 		cache->mipscale = surfscale;
 	}
+	else if( cache->batch == r_spanbatch )
+		R_FlushSpans(); // it is about to change (another light, another entity's texture)
 
 	if( surface->dlightframe == tr.framecount )
 		cache->dlight = 1;

@@ -1321,6 +1321,7 @@ qboolean GAME_EXPORT R_Init( void )
 	gEngfuncs.Cvar_RegisterVariable( &sw_clearcolor );
 	gEngfuncs.Cvar_RegisterVariable( &sw_drawflat );
 	gEngfuncs.Cvar_RegisterVariable( &sw_draworder );
+	gEngfuncs.Cvar_RegisterVariable( &sw_threads );
 	gEngfuncs.Cvar_RegisterVariable( &sw_maxedges );
 	gEngfuncs.Cvar_RegisterVariable( &sw_maxsurfs );
 	gEngfuncs.Cvar_RegisterVariable( &sw_mipscale );
@@ -1387,6 +1388,7 @@ qboolean GAME_EXPORT R_Init( void )
 
 void GAME_EXPORT R_Shutdown( void )
 {
+	R_ShutdownSpans();
 	R_ShutdownImages();
 	gEngfuncs.R_Free_Video();
 }

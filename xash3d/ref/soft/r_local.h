@@ -597,7 +597,7 @@ static inline uint LinearGammaTable( uint b )
 #define MINEDGES         NUMSTACKEDGES
 #define NUMSTACKSURFACES 2000
 #define MINSURFACES      NUMSTACKSURFACES
-#define MAXSPANS         6000
+#define MAXSPANS         24000 // rarely run out, so that a frame is drawn in one go
 
 // flags in finalvert_t.flags
 #define ALIAS_LEFT_CLIP    0x0001
@@ -784,6 +784,7 @@ typedef struct surfcache_s
 	unsigned           height;                      // DEBUG only needed for debug
 	float              mipscale;
 	image_t            *image;
+	unsigned int       batch;                       // the last one that draws from it (r_spanbatch)
 	byte               data[4];                     // width*height elements
 } surfcache_t;
 
@@ -878,6 +879,17 @@ extern fixed16_t   bbextents, bbextentt;
 
 void D_DrawSpans16( espan_t *pspans );
 void D_DrawZSpans( espan_t *pspans );
+
+//
+// r_spans.c
+//
+extern convar_t sw_threads;
+extern unsigned int r_spanbatch;
+void R_QueueSpans( const espan_t *spans );
+void R_QueueSky( const espan_t *spans );
+void R_FlushSpans( void );
+void R_DiscardSpans( void );
+void R_ShutdownSpans( void );
 void Turbulent8( espan_t *pspan );
 void NonTurbulent8( espan_t *pspan ); // PGM
 void D_BlendSpans16( espan_t *pspan, int alpha );

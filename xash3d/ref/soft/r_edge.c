@@ -584,13 +584,14 @@ Each surface has a linked list of its visible spans
 void R_ScanEdges( void )
 {
 	int  iv;
-	byte basespans[MAXSPANS * sizeof( espan_t ) + CACHE_SIZE];
+	static byte basespans[MAXSPANS * sizeof( espan_t ) + CACHE_SIZE];
 
 	espan_t *basespan_p = (espan_t *)
 			      ((uintptr_t)( basespans + CACHE_SIZE - 1 ) & ~( CACHE_SIZE - 1 ));
 	max_span_p = &basespan_p[MAXSPANS - RI.vrect.width];
 
 	span_p = basespan_p;
+	R_DiscardSpans();
 
 // clear active edges to just the background edges around the whole screen
 // FIXME: most of this only needs to be set up once
@@ -815,71 +816,6 @@ static void D_CalcGradients( msurface_t *pface )
 
 /*
 ==============
-D_SkyboxSample
-
-Sample the loaded skybox cubemap for a world-space view direction.
-Face selection and st mapping are shared with ref_gl through
-R_SkyboxAxisFromDir/R_SkyboxProject (ref_skybox.c).
-==============
-*/
-static pixel_t D_SkyboxSample( const vec3_t dir )
-{
-	const int axis = R_SkyboxAxisFromDir( dir );
-	float s, t;
-
-	if( !R_SkyboxProject( dir, axis, &s, &t ))
-		return 0;
-
-	// ref_gl flips t because GL texcoords are bottom-up (MakeSkyVec);
-	// our pixel rows are top-down, so the same flip is needed here
-	s = ( s + 1.0f ) * 0.5f;
-	t = 1.0f - ( t + 1.0f ) * 0.5f;
-
-	s = bound( 0.0f, s, 1.0f );
-	t = bound( 0.0f, t, 1.0f );
-
-	const image_t *tex = R_GetTexture( tr.skyboxTextures[r_skyTexOrder[axis]] );
-	const int tx = Q_min((int)( s * tex->width ), tex->width - 1 );
-	const int ty = Q_min((int)( t * tex->height ), tex->height - 1 );
-
-	return tex->pixels[0][ty * tex->width + tx];
-}
-
-/*
-==============
-D_SkyboxFillSurface
-
-Fill sky spans by sampling the skybox as a cubemap: every sky pixel
-gets the texel its world-space view ray points at.
-==============
-*/
-static void D_SkyboxFillSurface( surf_t *surf )
-{
-	for( espan_t *span = surf->spans; span; span = span->pnext )
-	{
-		pixel_t *pdest = d_viewbuffer + r_screenwidth * span->v;
-		const int u2 = span->u + span->count - 1;
-		vec3_t  dir, dstep;
-
-		// sample at pixel centers, not corners
-		const float dy = ( ycenter - ( span->v + 0.5f )) * yscaleinv;
-		const float dx = (( span->u + 0.5f ) - xcenter ) * xscaleinv;
-
-		VectorCopy( RI.base_vpn, dir );
-		VectorMA( dir, dx, RI.base_vright, dir );
-		VectorMA( dir, dy, RI.base_vup, dir );
-		VectorScale( RI.base_vright, xscaleinv, dstep );
-
-		for( int u = span->u; u <= u2; u++ )
-		{
-			pdest[u] = D_SkyboxSample( dir );
-			VectorAdd( dir, dstep, dir );
-		}
-	}
-}
-
-/*
-==============
 D_BackgroundSurf
 
 The grey background filler seen when there is a hole in the map
@@ -902,9 +838,12 @@ static void D_BackgroundSurf( surf_t *s )
 	}
 
 	if( have_skybox )
-		D_SkyboxFillSurface( s );
-	else
-		D_FlatFillSurface( s, (int)sw_clearcolor.value & 0xFFFF );
+	{
+		R_QueueSky( s->spans );
+		return;
+	}
+
+	D_FlatFillSurface( s, (int)sw_clearcolor.value & 0xFFFF );
 	D_DrawZSpans( s->spans );
 }
 
@@ -1113,9 +1052,13 @@ static void D_SolidSurf( surf_t *s )
 
 	D_CalcGradients( pface );
 
-	D_DrawSpans16( s->spans );
-
-	D_DrawZSpans( s->spans );
+	if( sw_texfilt.value == 1.0f )
+	{
+		D_DrawSpans16( s->spans );
+		D_DrawZSpans( s->spans );
+	}
+	else R_QueueSpans( s->spans );
+	pcurrentcache->batch = r_spanbatch; // after queueing it, which may have flushed
 
 	if( s->insubmodel )
 	{
@@ -1193,6 +1136,8 @@ void D_DrawSurfaces( void )
 	}
 	else
 		D_DrawflatSurfaces();
+
+	R_FlushSpans();
 
 	// RI.currententity = NULL;	//&r_worldentity;
 	VectorSubtract( RI.rvp.vieworigin, vec3_origin, tr.modelorg );
