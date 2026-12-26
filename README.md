@@ -14,10 +14,11 @@ hardware layer (`src/platform`) and its Buildroot foundations with its
 siblings, [Raspberry DOOM](https://github.com/ryanthomasdonald/raspberry-doom)
 and [Raspberry Quake](https://github.com/ryanthomasdonald/raspberry-quake).
 
-**Status: it runs on a Raspberry Pi 4** at 60 FPS in the opening chapters (800x600, full colour). The rest of the campaign is still to be played through on a Pi.
-> the same code: every campaign map loads and renders, saves (including ones
-> made by Half-Life on a PC) load, sound and input work. Speed on the Pi 4
-> is the open question.
+> **Status: it runs on a Raspberry Pi 4**, at 60 FPS in the opening chapters
+> (800x600; measured before the renderer went from 16-bit to full colour). On a
+> PC build of the same code every campaign map loads and renders, and saves
+> (including ones made by Half-Life on a PC) load. The campaign is still to be
+> played through on a Pi.
 
 ## Quick start
 
