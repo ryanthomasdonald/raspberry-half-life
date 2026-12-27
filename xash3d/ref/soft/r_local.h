@@ -400,27 +400,31 @@ void Mod_StudioLoadTextures( model_t *mod, void *data );
 void Mod_StudioUnloadTextures( void *data );
 
 //
-// r_polyse.c
+// r_spans.c
 //
-// !!! if this is changed, it must be changed in asm_draw.h too !!!
-typedef struct
+typedef enum
 {
-	void    *pdest;
-	short   *pz;
-	int     count;
-	pixel_t *ptex;
-	int     sfrac, tfrac, light, zi;
-} spanpackage_t;
+	TRI_FILL,             // opaque, and into the depth buffer
+	TRI_BLENDED,          // the colour's alpha
+	TRI_TEXTURE_BLENDED,  // the texture's alpha (in 2D the colour's too)
+	TRI_ADDITIVE,
+	TRI_TEXTURE_ADDITIVE, // by the texture's alpha
+	TRI_GLOW,             // additive, in front of everything
+	TRI_ENTITY_BLENDED,   // the entity's alpha, no light
+} triangle_style_t;
 
-extern void (*d_pdrawspans)( spanpackage_t * );
-void R_PolysetFillSpans8( spanpackage_t * );
-void R_PolysetDrawSpans8_33( spanpackage_t * );
-void R_PolysetDrawSpansConstant8_33( spanpackage_t *pspanpackage );
-void R_PolysetDrawSpansTextureBlended( spanpackage_t *pspanpackage );
-void R_PolysetDrawSpansBlended( spanpackage_t *pspanpackage );
-void R_PolysetDrawSpansAdditive( spanpackage_t *pspanpackage );
-void R_PolysetDrawSpansTextureAdditive( spanpackage_t *pspanpackage );
-void R_PolysetDrawSpansGlow( spanpackage_t *pspanpackage );
+typedef enum
+{
+	SPAN_SOLID,
+	SPAN_SKY,
+	SPAN_ALPHA,           // with holes
+	SPAN_BLEND,
+	SPAN_ADD,
+	SPAN_TURB,            // liquids
+	SPAN_TURB_BLEND,
+} span_style_t;
+
+extern triangle_style_t r_tristyle; // of the next triangles
 
 // #include "vid_common.h"
 
@@ -883,17 +887,11 @@ void D_DrawZSpans( espan_t *pspans );
 //
 extern convar_t sw_threads;
 extern unsigned int r_spanbatch;
-void R_QueueSpans( const espan_t *spans );
-void R_QueueSky( const espan_t *spans );
+void R_QueueSpans( const espan_t *spans, span_style_t style, int alpha, int height );
+void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalvert_t *c );
 void R_FlushSpans( void );
 void R_DiscardSpans( void );
 void R_ShutdownSpans( void );
-void Turbulent8( espan_t *pspan );
-void NonTurbulent8( espan_t *pspan ); // PGM
-void D_BlendSpans16( espan_t *pspan, int alpha );
-void D_AlphaSpans16( espan_t *pspan );
-void D_AddSpans16( espan_t *pspan );
-void TurbulentZ8( espan_t *pspan, int alpha );
 
 surfcache_t     *D_CacheSurface( msurface_t *surface, int miplevel );
 
@@ -988,12 +986,6 @@ extern int            r_leafkeys[MAX_MAP_LEAFS];
 extern mvertex_t *r_pcurrentvertbase;
 // extern int                      r_maxvalidedgeoffset;
 
-typedef struct
-{
-	finalvert_t *a, *b, *c;
-} aliastriangleparms_t;
-
-extern aliastriangleparms_t aliastriangleparms;
 
 
 extern int   r_aliasblendcolor;
@@ -1001,8 +993,6 @@ extern int   r_aliasblendcolor;
 extern float aliasxscale, aliasyscale, aliasxcenter, aliasycenter;
 extern float s_ziscale;
 
-void R_DrawTriangle( void );
-// void R_DrawTriangle (finalvert_t *index0, finalvert_t *index1, finalvert_t *index2);
 void R_AliasClipTriangle( finalvert_t *index0, finalvert_t *index1, finalvert_t *index2 );
 
 //

@@ -511,7 +511,7 @@ static void R_DrawEntitiesOnList( void )
 	tr.blend = 1.0f;
 //	GL_CheckForErrors();
 	// RI.currententity = CL_GetEntityByIndex(0);
-	d_pdrawspans = R_PolysetFillSpans8;
+	r_tristyle = TRI_FILL;
 	GL_SetRenderMode( kRenderNormal );
 	// first draw solid entities
 	for( int i = 0; i < tr.draw_list->num_solid_entities && !FBitSet( RI.rvp.flags, RF_ONLY_CLIENTDRAW ); i++ )
@@ -566,7 +566,7 @@ static void R_DrawEntitiesOnList( void )
 	if( FBitSet( RI.rvp.flags, RF_DRAW_WORLD ))
 		gEngfuncs.pfnDrawNormalTriangles();
 
-	d_pdrawspans = R_PolysetDrawSpans8_33;
+	r_tristyle = TRI_ENTITY_BLENDED;
 	// then draw translucent entities
 	for( int i = 0; i < tr.draw_list->num_trans_entities && !FBitSet( RI.rvp.flags, RF_ONLY_CLIENTDRAW ); i++ )
 	{
@@ -1057,6 +1057,7 @@ void GAME_EXPORT R_RenderScene( void )
 
 	// begin a new frame
 	tr.framecount++;
+	R_DiscardSpans(); // (left by an error)
 
 	if( tr.map_unload )
 	{
@@ -1087,7 +1088,7 @@ void GAME_EXPORT R_RenderScene( void )
 
 	R_DrawEntitiesOnList();
 
-//	R_DrawWaterSurfaces();
+	R_FlushSpans();
 
 //	R_EndGL();
 }

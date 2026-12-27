@@ -57,32 +57,32 @@ void GAME_EXPORT GL_Bind( int tmu, unsigned int texnum )
 	if( vid.rendermode == kRenderNormal )
 	{
 		r_affinetridesc.pskin = image->pixels[0];
-		d_pdrawspans = R_PolysetFillSpans8;
+		r_tristyle = TRI_FILL;
 	}
 	else if( vid.rendermode == kRenderTransAdd && image->alpha_pixels )
 	{
 		r_affinetridesc.pskin = image->alpha_pixels;
-		d_pdrawspans = R_PolysetDrawSpansTextureAdditive;
+		r_tristyle = TRI_TEXTURE_ADDITIVE;
 	}
 	else if( vid.rendermode == kRenderTransAdd )
 	{
 		r_affinetridesc.pskin = image->pixels[0];
-		d_pdrawspans = R_PolysetDrawSpansAdditive;
+		r_tristyle = TRI_ADDITIVE;
 	}
 	else if( vid.rendermode == kRenderGlow )
 	{
 		r_affinetridesc.pskin = image->pixels[0];
-		d_pdrawspans = R_PolysetDrawSpansGlow;
+		r_tristyle = TRI_GLOW;
 	}
 	else if( image->alpha_pixels )
 	{
 		r_affinetridesc.pskin = image->alpha_pixels;
-		d_pdrawspans = R_PolysetDrawSpansTextureBlended;
+		r_tristyle = TRI_TEXTURE_BLENDED;
 	}
 	else
 	{
 		r_affinetridesc.pskin = image->pixels[0];
-		d_pdrawspans = R_PolysetDrawSpansBlended;
+		r_tristyle = TRI_BLENDED;
 	}
 
 	r_affinetridesc.skinwidth = image->width;
@@ -430,6 +430,8 @@ static void GL_DeleteTexture( image_t *tex )
 	// already freed?
 	if( !tex->pixels[0] )
 		return;
+
+	R_FlushSpans(); // something queued may be drawn with it
 
 	// debug
 	if( !tex->name[0] )

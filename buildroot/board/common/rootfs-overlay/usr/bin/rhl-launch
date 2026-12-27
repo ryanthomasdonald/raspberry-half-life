@@ -186,6 +186,24 @@ elif [ ! -e /etc/rhl-release ] && [ -r /boot/engine/libxash.so ]; then
 		echo "rhl-launch: engine from the card: $(cat /boot/engine/version.txt 2>/dev/null)" >> /tmp/rhl-boot.log
 	fi
 fi
+# The game loads most sounds the first time they are heard, and some pictures the
+# first time they are seen: reading one off the card takes a frame or two. So read
+# them all ahead, in the background: Linux keeps them in memory (and gives it back
+# if it is needed). The maps too, with memory to spare: level changes are quicker.
+read_ahead() {
+	cd "$GAME_DIR/valve" || return
+	cat sentences.txt halflife.wad 2>/dev/null
+	for d in sound sprites models media; do
+		[ -d $d ] && find $d -type f ! -name '._*' -exec cat {} +
+	done
+	mem=$(sed -n 's/^MemTotal: *\([0-9]*\) kB/\1/p' /proc/meminfo)
+	[ "${mem:-0}" -gt 1500000 ] && find maps -name '*.bsp' ! -name '._*' -exec cat {} +
+}
+if [ ! -e /tmp/rhl-read-ahead ]; then
+	touch /tmp/rhl-read-ahead
+	( read_ahead > /dev/null 2>&1 ) &
+fi
+
 cd $ENGINE || exit 1
 # shellcheck disable=SC2086 # RHL_ARGS is deliberately word-split
 XASH3D_BASEDIR="$GAME_DIR" XASH3D_RODIR=/usr/share/rhl \

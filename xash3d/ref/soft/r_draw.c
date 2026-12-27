@@ -232,6 +232,7 @@ void GAME_EXPORT R_Set2DMode( qboolean enable )
 
 	if( enable )
 	{
+		R_FlushSpans(); // the view first
 		RI.currententity = NULL;
 		RI.currentmodel = NULL;
 	}

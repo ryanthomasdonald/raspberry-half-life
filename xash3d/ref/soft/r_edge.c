@@ -591,7 +591,6 @@ void R_ScanEdges( void )
 	max_span_p = &basespan_p[MAXSPANS - RI.vrect.width];
 
 	span_p = basespan_p;
-	R_DiscardSpans();
 
 // clear active edges to just the background edges around the whole screen
 // FIXME: most of this only needs to be set up once
@@ -859,12 +858,30 @@ static void D_BackgroundSurf( surf_t *s )
 
 	if( have_skybox )
 	{
-		R_QueueSky( s->spans );
+		R_QueueSpans( s->spans, SPAN_SKY, 0, 0 );
 		return;
 	}
 
 	D_FlatFillSurface( s, (int)sw_clearcolor.value & 0xFFFF );
 	D_DrawZSpans( s->spans );
+}
+
+// a liquid's texture is used as it is; its height
+static int D_SetLiquid( const msurface_t *face )
+{
+	const image_t *tex = R_GetTexture( face->texinfo->texture->gl_texturenum );
+
+	cacheblock = tex->pixels[0];
+	cachewidth = tex->width;
+
+	// (it repeats: the drawer relies on powers of two)
+	if( !cacheblock || ( tex->width & ( tex->width - 1 )) || ( tex->height & ( tex->height - 1 )))
+	{
+		tex = R_GetTexture( tr.defaultTexture );
+		cacheblock = tex->pixels[0];
+		cachewidth = tex->width;
+	}
+	return tex->height;
 }
 
 /*
@@ -880,8 +897,7 @@ static void D_TurbulentSurf( surf_t *s )
 
 	pface = s->msurf;
 	miplevel = 0;
-	cacheblock = R_GetTexture( pface->texinfo->texture->gl_texturenum )->pixels[0];
-	cachewidth = 64;
+	const int height = D_SetLiquid( pface );
 
 	if( s->insubmodel )
 	{
@@ -899,17 +915,7 @@ static void D_TurbulentSurf( surf_t *s )
 
 	D_CalcGradients( pface );
 
-// ============
-// PGM
-	// textures that aren't warping are just flowing. Use NonTurbulent8 instead
-	if( !( pface->flags & SURF_DRAWTURB ))
-		NonTurbulent8( s->spans );
-	else
-		Turbulent8( s->spans );
-// PGM
-// ============
-
-	D_DrawZSpans( s->spans );
+	R_QueueSpans( s->spans, SPAN_TURB, 255, height );
 
 	if( s->insubmodel )
 	{
@@ -968,14 +974,14 @@ static void D_AlphaSurf( surf_t *s )
 	else
 		miplevel = 0;
 
-	const int alpha = RI.currententity->curstate.renderamt;
+	const int alpha = bound( 0, RI.currententity->curstate.renderamt, 255 );
 
 	if( s->flags & SURF_DRAWTURB )
 	{
-		cacheblock = R_GetTexture( pface->texinfo->texture->gl_texturenum )->pixels[0];
-		cachewidth = 64;
+		const int height = D_SetLiquid( pface );
+
 		D_CalcGradients( pface );
-		TurbulentZ8( s->spans, alpha );
+		R_QueueSpans( s->spans, SPAN_TURB_BLEND, alpha, height );
 	}
 	else
 	{
@@ -989,12 +995,10 @@ static void D_AlphaSurf( surf_t *s )
 
 
 
-		if( RI.currententity->curstate.rendermode == kRenderTransAlpha )
-			D_AlphaSpans16( s->spans );
-		else if( RI.currententity->curstate.rendermode == kRenderTransAdd )
-			D_AddSpans16( s->spans );
-		else
-			D_BlendSpans16( s->spans, alpha );
+		const int mode = RI.currententity->curstate.rendermode;
+
+		R_QueueSpans( s->spans, mode == kRenderTransAlpha ? SPAN_ALPHA : mode == kRenderTransAdd ? SPAN_ADD : SPAN_BLEND, alpha, 0 );
+		pcurrentcache->batch = r_spanbatch;
 	}
 
 	VectorCopy( world_transformed_modelorg,
@@ -1075,8 +1079,8 @@ static void D_SolidSurf( surf_t *s )
 		D_DrawSpans16( s->spans );
 		D_DrawZSpans( s->spans );
 	}
-	else R_QueueSpans( s->spans );
-	pcurrentcache->batch = r_spanbatch; // after queueing it, which may have flushed
+	else R_QueueSpans( s->spans, SPAN_SOLID, 255, 0 );
+	pcurrentcache->batch = r_spanbatch;
 
 	if( s->insubmodel )
 	{
@@ -1154,8 +1158,6 @@ void D_DrawSurfaces( void )
 	}
 	else
 		D_DrawflatSurfaces();
-
-	R_FlushSpans();
 
 	// RI.currententity = NULL;	//&r_worldentity;
 	VectorSubtract( RI.rvp.vieworigin, vec3_origin, tr.modelorg );

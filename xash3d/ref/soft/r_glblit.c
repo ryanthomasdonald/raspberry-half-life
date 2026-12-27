@@ -482,8 +482,62 @@ void R_BlitScreen( void )
 	swblit.pUnlockBuffer();
 }
 
+/*
+========================
+R_SmallShot
+
+The frame, made smaller: each pixel is the average of the corners of
+what it stands for. (Every
+save has one, taken while the game goes on: the general way below took 20 ms)
+========================
+*/
+static rgbdata_t *R_SmallShot( int width, int height )
+{
+	rgbdata_t *shot = Mem_Calloc( r_temppool, sizeof( rgbdata_t ));
+
+	shot->width = width;
+	shot->height = height;
+	shot->flags = IMAGE_HAS_COLOR;
+	shot->type = PF_BGRA_32;
+	shot->size = width * height * sizeof( pixel_t );
+	shot->buffer = Mem_Malloc( r_temppool, shot->size );
+
+	pixel_t *dst = (pixel_t *)shot->buffer;
+
+	for( int y = 0; y < height; y++ )
+	{
+		const int y0 = y * vid.height / height, y1 = Q_max(( y + 1 ) * vid.height / height - 1, y0 );
+		const pixel_t *top = vid.buffer + vid.rowbytes * y0, *bottom = vid.buffer + vid.rowbytes * y1;
+
+		for( int x = 0; x < width; x++ )
+		{
+			const int x0 = x * vid.width / width, x1 = Q_max(( x + 1 ) * vid.width / width - 1, x0 );
+			const pixel_t p[4] = { top[x0], top[x1], bottom[x0], bottom[x1] };
+			uint rb = 0x20002, g = 0x200; // (channels apart, with room for the sum)
+
+			for( int i = 0; i < 4; i++ )
+			{
+				rb += p[i] & 0xFF00FF;
+				g += p[i] & 0xFF00;
+			}
+			*dst++ = PIXEL_OPAQUE | ( rb >> 2 & 0xFF00FF ) | ( g >> 2 & 0xFF00 );
+		}
+	}
+
+	return shot;
+}
+
 qboolean GAME_EXPORT VID_ScreenShot( const char *filename, int shot_type )
 {
+	if( shot_type == VID_MINISHOT && vid.height >= 200 )
+	{
+		rgbdata_t *shot = R_SmallShot( Q_rint( 200 * ((double)vid.width / vid.height )), 200 );
+		const qboolean ok = gEngfuncs.FS_SaveImage( filename, shot );
+
+		gEngfuncs.FS_FreeImage( shot );
+		return ok;
+	}
+
 	uint flags = IMAGE_FLIP_Y;
 	int  width = 0, height = 0;
 

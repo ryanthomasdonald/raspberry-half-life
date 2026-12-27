@@ -305,11 +305,6 @@ void R_AliasClipTriangle( finalvert_t *index0, finalvert_t *index1, finalvert_t 
 
 // draw triangles
 	for( int i = 1; i < k - 1; i++ )
-	{
-		aliastriangleparms.a = &fv[pingpong][0];
-		aliastriangleparms.b = &fv[pingpong][i];
-		aliastriangleparms.c = &fv[pingpong][i + 1];
-		R_DrawTriangle();
-	}
+		R_QueueTriangle( &fv[pingpong][0], &fv[pingpong][i], &fv[pingpong][i + 1] );
 }
 

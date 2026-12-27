@@ -9,7 +9,9 @@ they are, and the traps already found. The user-facing overview is in
 **It runs on a Pi 4** (test2, 2026-12-26): 60 FPS some of the time at 800x600,
 with one core drawing (RENDER 10.3 ms, SCALE 3.4 ms at the tram's round door).
 Update 3 draws on all four: 6.4 ms there, 3 to 5 ms in the first labs. Update 4
-is in full colour (to be measured).
+is in full colour, as fast. With update 4: 30 FPS in the lab with the headcrab in the
+tube (glass, a glow and lightning, on one core), 30 ms hitches at each new line of
+speech, 42 ms at an autosave: what update 5 is about (to be measured).
 
 **The Pi 5 image** (`RHL_BOARD=pi5`) is Raspberry DOOM's, proven on hardware: the
 same kernel commit with bcm2712's configuration and 4K pages, code for the
@@ -58,12 +60,14 @@ Then: Opposing Force and Blue Shift.
 * **Saving doesn't stop the game** (`filesystem/cardguard.c`): files are written
   to memory, and a thread puts them on the card, in order. The running game's own
   `save/*.HL?` files never leave RAM.
-* **The world is drawn on every core** (`ref/soft/r_spans.c`). The edge list
-  leaves each pixel to one surface, so the spans can be drawn in any order: they
-  are queued, and threads take strips of 16 lines. Anything that is about to
-  reuse a lit texture still waiting calls `R_FlushSpans` first. Bit-exact with
-  the old code, for any number of threads (`sw_threads`). Models, sprites,
-  translucent brushes and the HUD are still drawn on the main thread.
+* **The whole 3D view is drawn on every core** (`ref/soft/r_spans.c`). The main
+  thread queues spans (world, brush models) and triangles (models, sprites, beams);
+  threads take strips of 16 lines and draw each strip's share in the order it was
+  queued. Exactly the same picture for any number of threads (`sw_threads`). Who
+  reuses or frees a texture calls `R_FlushSpans` first. The HUD and the menu are
+  drawn at once, on the main thread.
+* **The launcher reads the sounds, sprites, models and maps ahead** into Linux's
+  cache: a line of speech is loaded when it is first said, which took a frame.
 * **Texture size follows how far a texture is stretched** (`D_MipAdjust`):
   one surface in six is.
 * **Updates without flashing**: a test image takes the engine's files from an
@@ -138,8 +142,6 @@ Worth offering upstream.
 
 ## Next
 
-* Measure test3 on the Pi 4. Then models and sprites on other cores (a fight's
-  biggest remaining cost).
 * Coloured lighting.
 * Sound: about 0.4% of samples clip in busy scenes; the mix has no headroom.
 * Opposing Force and Blue Shift (their game code is on other
