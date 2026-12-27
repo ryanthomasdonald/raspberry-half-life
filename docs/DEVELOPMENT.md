@@ -24,7 +24,9 @@ display's memory, pictures of the HUD and the menu and screen tints four at a ti
 autosaves with a quarter less to do. On a Pi 4 at 960x600: scaling 1.7 ms down to 0.3,
 `c1a0e` 7.8 ms a frame down to 6.9, no slow frame in `c1a0c` (worst 15.6). At a size that
 isn't an exact 2x it was 18 ms, 10.5 of them scaling. Update 14: the display chip does
-those too (not yet tried on a Pi): about 8 ms, by that log.
+those too: 1280x800 averages 9.0 ms in `c1a0e` and 9.6 in `c1a0c`, with 0.9% of the
+cascade's frames too slow and the menus at 15 to 23 ms. Update 15 (not yet tried on a
+Pi): glows, lightning and water eight pixels at a time, menus and HUD on all cores.
 
 **The Pi 5 image** (`RHL_BOARD=pi5`) is Raspberry DOOM's, proven on hardware: the
 same kernel commit with bcm2712's configuration and 4K pages, code for the
@@ -103,6 +105,14 @@ Then: Opposing Force and Blue Shift.
   turn), and nothing is copied; `RHL_NO_COPY=0` turns that off. The renderer copies
   the last picture first when something counts on it (`R_KeepPicture`): on a PC,
   `RHL_FAKE_POISON=1` shows in magenta whatever forgot to.
+* **The HUD has one size**: laid out for 600 lines and scaled up from there
+  (`hud_scale 0`, `CL_GetScreenInfo`), drawn with the anniversary edition's larger
+  pictures (`SPR_FindSharp`), averaged down (`R_ScaleTexels`).
+* **Pictures are drawn on all cores**, in strips (`R_FinishPictures`). Whoever changes or
+  reads what a queued one uses calls `R_FlushSpans` first.
+* **Where a Pi loses its time**: the end of `slow-frames.txt` has where the main thread
+  was in slow frames, 1000 times a second; `scripts/where.py` names the functions, given
+  the libraries of that build. (`RHL_PROFILE=0` turns it off.)
 * **Slow frames explain themselves** (`platform/rpi/slow_rpi.c`): with
   `RHL_SLOW_LOG=1`, `valve/slow-frames.txt` on the card says what each frame over
   16.7 ms was spent on, and the averages of each map. It is written 5 s into the game,

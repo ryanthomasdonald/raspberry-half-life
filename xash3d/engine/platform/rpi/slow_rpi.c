@@ -21,8 +21,13 @@ map) to slow-frames.txt in the game's folder, at most once a minute.
 RHL_FRAME_CSV=file: every frame, for tests on a PC.
 */
 
+#include <link.h>
 #include <pthread.h>
+#include <signal.h>
+#include <sys/syscall.h>
 #include <time.h>
+#include <ucontext.h>
+#include <unistd.h>
 #include "common.h"
 #include "client.h"
 #include "library.h"
@@ -80,6 +85,190 @@ static struct
 	double   *ref_drawing; // libref_soft's own account
 	double   last_drawing;
 } sl;
+
+/*
+==============
+What the main thread is doing, 1000 times a second: a signal notes where it is. The notes of
+frames that were too slow in play are kept, and written out as places in our libraries.
+Where a Pi loses its time a PC can't tell: it waits for the memory at other places.
+RHL_PROFILE=0 turns it off
+==============
+*/
+#define PROF_FRAME  64   // notes of a frame
+#define PROF_PLACES 2048
+#define PROF_SHIFT  6    // bytes of code: 64 are one place
+
+typedef struct
+{
+	byte   cause, module; // what took longest in its frame
+	uint   place, count;
+} profplace_t;
+
+static struct
+{
+	int       on; // -1 no, 1 yes
+	timer_t   timer;
+	volatile int count;
+	uintptr_t at[PROF_FRAME];
+	struct { uintptr_t start, end, base; char name[24]; } modules[24];
+	int       nummodules;
+	profplace_t places[PROF_PLACES];
+	uint      frames[RP_COUNT], notes[RP_COUNT];
+} prof;
+
+static void PR_Signal( int sig, siginfo_t *info, void *context )
+{
+#ifdef __aarch64__
+	const uintptr_t pc = ((ucontext_t *)context )->uc_mcontext.pc;
+#elif defined( __x86_64__ )
+	const uintptr_t pc = ((ucontext_t *)context )->uc_mcontext.gregs[REG_RIP];
+#else
+	const uintptr_t pc = 0;
+#endif
+	const int n = prof.count;
+
+	if( n < PROF_FRAME )
+	{
+		prof.at[n] = pc;
+		prof.count = n + 1;
+	}
+}
+
+static void PR_Start( void )
+{
+	const char *e = getenv( "RHL_PROFILE" );
+	struct sigaction act = { 0 };
+	struct sigevent  ev = { 0 };
+	const struct itimerspec every = { { 0, 1000000 }, { 0, 1000000 } };
+
+	prof.on = -1;
+	if( e && *e && !atoi( e ))
+		return;
+
+	act.sa_sigaction = PR_Signal;
+	act.sa_flags = SA_SIGINFO | SA_RESTART;
+	sigemptyset( &act.sa_mask );
+	ev.sigev_notify = SIGEV_THREAD_ID;
+	ev.sigev_signo = SIGPROF;
+	ev._sigev_un._tid = syscall( SYS_gettid );
+	if( sigaction( SIGPROF, &act, NULL ) || timer_create( CLOCK_MONOTONIC, &ev, &prof.timer ))
+		return;
+	if( timer_settime( prof.timer, 0, &every, NULL ))
+		timer_delete( prof.timer );
+	else prof.on = 1;
+}
+
+static void PR_Stop( void )
+{
+	if( prof.on == 1 )
+		timer_delete( prof.timer );
+	prof.on = -1;
+}
+
+static int PR_AddModule( struct dl_phdr_info *info, size_t size, void *data )
+{
+	for( int i = 0; i < info->dlpi_phnum && prof.nummodules < ARRAYSIZE( prof.modules ); i++ )
+	{
+		const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+
+		if( ph->p_type != PT_LOAD || !( ph->p_flags & PF_X ))
+			continue;
+
+		const char *name = Q_strrchr( info->dlpi_name, '/' );
+
+		prof.modules[prof.nummodules].base = info->dlpi_addr;
+		prof.modules[prof.nummodules].start = info->dlpi_addr + ph->p_vaddr;
+		prof.modules[prof.nummodules].end = info->dlpi_addr + ph->p_vaddr + ph->p_memsz;
+		Q_strncpy( prof.modules[prof.nummodules++].name, name ? name + 1 : info->dlpi_name[0] ? info->dlpi_name : "xash3d", sizeof( prof.modules[0].name ));
+	}
+	return 0;
+}
+
+static void PR_FrameDone( qboolean slow, int cause )
+{
+	const int n = prof.count;
+
+	if( slow && prof.on == 1 )
+	{
+		if( !prof.nummodules )
+			dl_iterate_phdr( PR_AddModule, NULL );
+
+		prof.frames[cause]++;
+		for( int i = 0; i < n; i++ )
+		{
+			int m;
+
+			for( m = 0; m < prof.nummodules && ( prof.at[i] < prof.modules[m].start || prof.at[i] >= prof.modules[m].end ); m++ );
+			if( m == prof.nummodules )
+				continue;
+
+			const uint place = ( prof.at[i] - prof.modules[m].base ) >> PROF_SHIFT;
+
+			prof.notes[cause]++;
+			for( uint h = place * 31 + m * 977 + cause, k = 0; k < 64; h++, k++ )
+			{
+				profplace_t *p = &prof.places[h % PROF_PLACES];
+
+				if( p->count && ( p->place != place || p->module != m || p->cause != cause ))
+					continue;
+				p->place = place;
+				p->module = m;
+				p->cause = cause;
+				p->count++;
+				break;
+			}
+		}
+	}
+	prof.count = 0;
+}
+
+static int PR_Compare( const void *a, const void *b )
+{
+	const profplace_t *p = a, *q = b;
+
+	return p->cause != q->cause ? p->cause - q->cause : p->count != q->count ? (int)q->count - (int)p->count : (int)p->place - (int)q->place;
+}
+
+static void PR_Write( file_t *f )
+{
+	static profplace_t sorted[PROF_PLACES];
+	int n = 0;
+
+	for( int i = 0; i < PROF_PLACES; i++ )
+	{
+		if( prof.places[i].count )
+			sorted[n++] = prof.places[i];
+	}
+	if( !n )
+		return;
+
+	qsort( sorted, n, sizeof( sorted[0] ), PR_Compare );
+	FS_Printf( f, "\nWhere the main thread was in slow frames (for the developer: module, place, times seen):" );
+	for( int i = 0, cause = -1, inrow = 0, shown = 0; i < n; i++ )
+	{
+		if( sorted[i].cause != cause )
+		{
+			cause = sorted[i].cause;
+			inrow = shown = 0;
+			FS_Printf( f, "\n%s, %u frames, %u notes:", names[cause], prof.frames[cause], prof.notes[cause] );
+		}
+		if( shown++ >= 160 )
+			continue;
+		FS_Printf( f, "%s%c%x:%u", inrow++ % 16 ? " " : "\n", 'a' + sorted[i].module, sorted[i].place << PROF_SHIFT, sorted[i].count );
+	}
+	FS_Printf( f, "\nmodules:" );
+	for( int m = 0; m < prof.nummodules; m++ )
+	{
+		for( int i = 0; i < n; i++ )
+		{
+			if( sorted[i].module != m )
+				continue;
+			FS_Printf( f, " %c=%s", 'a' + m, prof.modules[m].name );
+			break;
+		}
+	}
+	FS_Printf( f, "\n" );
+}
 
 static double SL_Now( void )
 {
@@ -161,6 +350,7 @@ static void SL_Write( void )
 		if( line->more )
 			FS_Printf( f, "%-22s         ... and %u more like it, the slowest %.1f\n", "", line->more, line->worst * 1e3 );
 	}
+	PR_Write( f );
 	FS_Close( f );
 }
 
@@ -195,7 +385,10 @@ static void SL_FrameDone( double now )
 	}
 
 	if( !playing || !clgame.mapname[0] )
+	{
+		PR_FrameDone( false, 0 );
 		return;
+	}
 
 	// the menu is another matter, and so is each resolution
 	char label[48];
@@ -225,7 +418,10 @@ static void SL_FrameDone( double now )
 	if( !sl.saved )
 		sl.unsaved = true;
 	if( work * 1e3 <= SLOW_MS )
+	{
+		PR_FrameDone( false, 0 );
 		return;
+	}
 
 	m->slow++;
 	sl.unsaved = true;
@@ -236,6 +432,9 @@ static void SL_FrameDone( double now )
 		if( p != RP_WAIT && sl.spent[p] > sl.spent[cause] )
 			cause = p;
 	}
+
+	// (in play, and not when it is known what it waited for)
+	PR_FrameDone( sl.spent[RP_VIEW] > 0.0001 && !sl.loads && cause != RP_SAVING, cause );
 
 	// a resolution that is too much for the Pi makes hundreds of them
 	slowline_t *l = sl.numlines ? &sl.lines[( sl.numlines - 1 ) % MAX_LINES] : NULL;
@@ -287,6 +486,8 @@ void RPi_SlowFrameEnd( void )
 		}
 		sl.on = sl.csv || ( on && atoi( on )) ? 1 : -1;
 		sl.main = pthread_self();
+		if( sl.on == 1 && !sl.csv )
+			PR_Start();
 		sl.began = sl.written = SL_Now();
 	}
 	if( sl.on != 1 )
@@ -308,6 +509,7 @@ void RPi_SlowFrameStart( void )
 		return;
 
 	memset( sl.spent, 0, sizeof( sl.spent ));
+	prof.count = 0; // (not the wait for the screen)
 	sl.screens = 0;
 	sl.loads = 0;
 	sl.slowest = 0.0;
@@ -319,6 +521,7 @@ void RPi_SlowFrameStart( void )
 void RPi_SlowShutdown( void )
 {
 	sl.ref_drawing = NULL;
+	PR_Stop();
 	if( sl.on == 1 && sl.nummaps )
 		SL_Write();
 	if( sl.csv )
