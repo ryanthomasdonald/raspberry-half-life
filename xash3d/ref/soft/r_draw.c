@@ -527,6 +527,14 @@ static picture_t *R_QueuePicture( pickind_t kind, int x, int y, int w, int h )
 
 	picture_t *pic = &pictures[numpictures++];
 
+	// Light that is added is as strong as its alpha: said before or after the colour was
+	// given (the menu's buttons do it in this order, and faded at once, not slowly)
+	const float strength = vid.rendermode == kRenderTransAdd ? bound( 0.0f, vid.given[3], 1.0f ) : 1.0f;
+	uint        rgb[3];
+
+	for( int i = 0; i < 3; i++ )
+		rgb[i] = bound( 0.0f, vid.given[i] * strength, 1.0f ) * 255.0f + 0.5f;
+
 	memset( pic, 0, sizeof( *pic ));
 	pic->kind = kind;
 	pic->x = x;
@@ -534,8 +542,8 @@ static picture_t *R_QueuePicture( pickind_t kind, int x, int y, int w, int h )
 	pic->w = w;
 	pic->h = h;
 	pic->rendermode = vid.rendermode;
-	pic->color = vid.color;
-	pic->alpha = vid.alpha;
+	pic->color = PIXEL_RGB( rgb[0], rgb[1], rgb[2] );
+	pic->alpha = bound( 0.0f, vid.given[3], 1.0f ) * 255.0f + 0.5f;
 	return pic;
 }
 
@@ -686,7 +694,7 @@ void Draw_Fill( int x, int y, int w, int h )
 	if( w <= 0 || h <= 0 || ( vid.alpha == 0 && vid.rendermode != kRenderScreenFadeModulate ))
 		return;
 
-	R_QueuePicture( PIC_FILL, x, y, w, h )->color = PIXEL_RGB( vid.rgba[0], vid.rgba[1], vid.rgba[2] );
+	R_QueuePicture( PIC_FILL, x, y, w, h );
 }
 
 /*
@@ -707,7 +715,8 @@ void GAME_EXPORT R_Set2DMode( qboolean enable )
 {
 	tri_color_valid = false;
 	vid.color = COLOR_WHITE;
-	memset( vid.rgba, 255, sizeof( vid.rgba ));
+	for( int i = 0; i < 4; i++ )
+		vid.given[i] = 1.0f;
 	vid.is2d = enable;
 	vid.alpha = 255;
 

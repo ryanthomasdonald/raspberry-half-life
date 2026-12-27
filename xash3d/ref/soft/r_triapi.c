@@ -99,6 +99,11 @@ void GAME_EXPORT _TriColor4f( float rr, float gg, float bb, float aa )
 	lastmode = vid.rendermode | vid.is2d << 8;
 	tri_color_valid = true;
 
+	vid.given[0] = rr;
+	vid.given[1] = gg;
+	vid.given[2] = bb;
+	vid.given[3] = aa;
+
 	// pglColor4f( r, g, b, a );
 	if( vid.rendermode == kRenderTransAdd || vid.rendermode == kRenderGlow )
 		rr *= aa, gg *= aa, bb *= aa;
@@ -119,11 +124,8 @@ void GAME_EXPORT _TriColor4f( float rr, float gg, float bb, float aa )
 	if( !vid.is2d && vid.rendermode == kRenderNormal )
 		return;
 
-	for( int i = 0; i < 4; i++ )
-		vid.rgba[i] = rgba[i] * 255.0f + 0.5f;
-
-	vid.alpha = vid.rgba[3];
-	vid.color = PIXEL_RGB( vid.rgba[0], vid.rgba[1], vid.rgba[2] );
+	vid.alpha = rgba[3] * 255.0f + 0.5f;
+	vid.color = PIXEL_RGB((uint)( rgba[0] * 255.0f + 0.5f ), (uint)( rgba[1] * 255.0f + 0.5f ), (uint)( rgba[2] * 255.0f + 0.5f ));
 }
 
 /*
