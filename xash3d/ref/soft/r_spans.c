@@ -1305,6 +1305,8 @@ Draw everything queued
 */
 void R_FlushSpans( void )
 {
+	R_FinishPictures();
+
 	if( !running && !sq->numqueued && !sq->numjobs && !sq->numworld )
 		return;
 

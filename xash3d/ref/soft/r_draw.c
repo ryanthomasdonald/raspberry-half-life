@@ -13,6 +13,7 @@ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 GNU General Public License for more details.
 */
 
+#include <stdatomic.h>
 #include "r_local.h"
 #include "r_vector.h"
 
@@ -30,6 +31,42 @@ void R_GetTextureParms( int *w, int *h, int texnum )
 	if( h )
 		*h = glt->srcHeight;
 }
+
+/*
+=============
+Pictures are queued, and drawn at the end of the frame, or before anything else needs them
+to be there, by all cores: each takes strips of the screen, and draws what is in them in
+the order it came. Reading what is there and writing it back is most of the work in the
+menu, and one core can't get more than half of what the memory has to give
+=============
+*/
+typedef enum
+{
+	PIC_PICTURE,
+	PIC_FILL,
+	PIC_KEEP, // the last frame's picture, see R_KeepPicture
+} pickind_t;
+
+typedef struct
+{
+	pickind_t     kind;
+	int           x, y, w, h; // on the screen, all of it
+	const pixel_t *texels, *last;
+	int           pitch;
+	uint          fstep;      // along a row, 16.16
+	int           skip, th, ph; // rows: texel ( skip + v ) * th / ph
+	qboolean      transparent; // the picture's own alpha counts
+	int           rendermode;
+	pixel_t       color;
+	byte          alpha;
+} picture_t;
+
+#define MAX_PICTURES 2048
+#define PIC_STRIP    32 // lines
+
+static picture_t  pictures[MAX_PICTURES];
+static int        numpictures;
+static atomic_int nextstrip;
 
 /*
 =============
@@ -77,10 +114,10 @@ static inline __attribute__(( always_inline )) uint4 R_RowPixels4( uint4 src, ui
 	return ( p & ~none ) | ( dst & none );
 }
 
-static inline __attribute__(( always_inline )) void R_RowStyle( pixel_t *dest, const pixel_t *src, int count, uint opaque, const row_style_t style, const qboolean tinted, const qboolean faded )
+static inline __attribute__(( always_inline )) void R_RowStyle( pixel_t *dest, const pixel_t *src, int count, uint opaque, const row_style_t style, const qboolean tinted, const qboolean faded, const picture_t *pic )
 {
-	const color8_t color = R_SetColor8( vid.color );
-	const uint4    alpha = (uint4){ 0 } + vid.alpha;
+	const color8_t color = R_SetColor8( pic->color );
+	const uint4    alpha = (uint4){ 0 } + pic->alpha;
 	uint4          s, d = { 0 };
 
 	for( ; count >= 4; count -= 4, src += 4, dest += 4 )
@@ -102,14 +139,16 @@ static inline __attribute__(( always_inline )) void R_RowStyle( pixel_t *dest, c
 	}
 }
 
-// transparent: the picture's own alpha counts
-static void R_DrawRow( pixel_t *dest, const pixel_t *source, int count, uint fstep, qboolean transparent )
+static void R_DrawRow( pixel_t *dest, const pixel_t *source, const picture_t *pic )
 {
+	const uint     fstep = pic->fstep;
+	const qboolean transparent = pic->transparent;
+	int            count = pic->w;
 	const uint     opaque = transparent ? 0 : PIXEL_OPAQUE;
-	const qboolean tinted = vid.color != COLOR_WHITE;
+	const qboolean tinted = pic->color != COLOR_WHITE;
 	pixel_t        row[ROW_PIXELS];
 
-	if( fstep != 0x10000 && !tinted && !transparent && vid.alpha == 255 && vid.rendermode != kRenderTransAdd && vid.rendermode != kRenderScreenFadeModulate )
+	if( fstep != 0x10000 && !tinted && !transparent && pic->alpha == 255 && pic->rendermode != kRenderTransAdd && pic->rendermode != kRenderScreenFadeModulate )
 	{
 		for( uint u = 0, f = 0; u < count; u++, f += fstep )
 			dest[u] = source[f >> 16] | PIXEL_OPAQUE;
@@ -129,19 +168,19 @@ static void R_DrawRow( pixel_t *dest, const pixel_t *source, int count, uint fst
 				row[u] = source[( f + u * fstep ) >> 16];
 		}
 
-		if( vid.rendermode == kRenderTransAdd )
-			R_RowStyle( dest, src, n, opaque, ROW_ADD, tinted, false );
-		else if( vid.rendermode == kRenderScreenFadeModulate )
-			R_RowStyle( dest, src, n, opaque, ROW_MODULATE, false, false );
-		else if( vid.alpha < 255 )
-			R_RowStyle( dest, src, n, opaque, ROW_BLEND, true, true );
+		if( pic->rendermode == kRenderTransAdd )
+			R_RowStyle( dest, src, n, opaque, ROW_ADD, tinted, false, pic );
+		else if( pic->rendermode == kRenderScreenFadeModulate )
+			R_RowStyle( dest, src, n, opaque, ROW_MODULATE, false, false, pic );
+		else if( pic->alpha < 255 )
+			R_RowStyle( dest, src, n, opaque, ROW_BLEND, true, true, pic );
 		else if( transparent && tinted )
-			R_RowStyle( dest, src, n, opaque, ROW_BLEND, true, false );
+			R_RowStyle( dest, src, n, opaque, ROW_BLEND, true, false, pic );
 		else if( transparent )
-			R_RowStyle( dest, src, n, opaque, ROW_BLEND, false, false );
+			R_RowStyle( dest, src, n, opaque, ROW_BLEND, false, false, pic );
 		else if( tinted )
-			R_RowStyle( dest, src, n, opaque, ROW_COPY, true, false );
-		else R_RowStyle( dest, src, n, opaque, ROW_COPY, false, false );
+			R_RowStyle( dest, src, n, opaque, ROW_COPY, true, false, pic );
+		else R_RowStyle( dest, src, n, opaque, ROW_COPY, false, false, pic );
 
 		f += n * fstep;
 		dest += n;
@@ -165,6 +204,8 @@ uint r_smalltexels; // this frame
 
 void R_FreeSmallPicture( image_t *pic )
 {
+	if( pic->small.pixels )
+		R_FinishPictures(); // (it may be in the queue)
 	if( pic->small.pixels )
 		Mem_Free( pic->small.pixels );
 	memset( &pic->small, 0, sizeof( pic->small ));
@@ -246,6 +287,177 @@ static qboolean R_SmallPicture( image_t *pic, int w, int h, int s1, int t1, int 
 
 /*
 =============
+R_FillRow
+
+R_DrawRow with one colour: what doesn't change along the row is worked out before it. On
+Xen the whole screen is tinted, every frame
+=============
+*/
+static inline __attribute__(( always_inline )) uint4 R_FillPixels4( uint4 dst, const row_style_t style, uint4 color, const color8_t c, ushort8 left )
+{
+	if( style == ROW_COPY )
+		return color;
+	if( style == ROW_MODULATE )
+		return R_Color4( dst, c );
+	if( style == ROW_ADD )
+		return R_Add4( color, dst );
+	return PIXEL_OPAQUE | R_Pixels( R_RedBlue( dst ) * left + c.rb, R_AlphaGreen( dst ) * left + c.ag );
+}
+
+static inline __attribute__(( always_inline )) void R_FillRow( pixel_t *dest, int count, pixel_t color, uint alpha, const row_style_t style )
+{
+	const uint4   color4 = (uint4){ 0 } + color;
+	const uint    a = alpha + ( alpha >> 7 ); // as BLEND_ALPHA
+	const ushort8 left = (ushort8){ 0 } + (uint16_t)( 256 - a );
+	color8_t      c = R_SetColor8( color );
+	uint4         d = { 0 };
+
+	if( style == ROW_BLEND )
+	{
+		c.rb = R_RedBlue( color4 ) * (uint16_t)a + 0x80;
+		c.ag = R_AlphaGreen( color4 ) * (uint16_t)a + 0x80;
+	}
+
+	for( ; count >= 4; count -= 4, dest += 4 )
+	{
+		memcpy( &d, dest, sizeof( d ));
+		d = R_FillPixels4( d, style, color4, c, left );
+		memcpy( dest, &d, sizeof( d ));
+	}
+	if( count > 0 )
+	{
+		memcpy( &d, dest, count * sizeof( *dest ));
+		d = R_FillPixels4( d, style, color4, c, left );
+		memcpy( dest, &d, count * sizeof( *dest ));
+	}
+}
+
+/*
+=============
+R_DrawPicture
+
+The lines from top to bottom of one
+=============
+*/
+static void R_DrawPicture( const picture_t *pic, int top, int bottom )
+{
+	top = Q_max( top, pic->y );
+	bottom = Q_min( bottom, pic->y + pic->h );
+
+	for( int y = top; y < bottom; y++ )
+	{
+		pixel_t *dest = vid.buffer + y * vid.rowbytes + pic->x;
+
+		if( pic->kind == PIC_KEEP )
+			memcpy( dest, pic->last + y * vid.rowbytes, pic->w * sizeof( *dest ));
+		else if( pic->kind == PIC_PICTURE )
+			R_DrawRow( dest, pic->texels + ( pic->skip + y - pic->y ) * pic->th / pic->ph * pic->pitch, pic );
+		else if( pic->rendermode == kRenderScreenFadeModulate )
+			R_FillRow( dest, pic->w, pic->color, 255, ROW_MODULATE );
+		else if( pic->rendermode == kRenderTransAdd ) // (alpha is in the colour already: see _TriColor4f)
+			R_FillRow( dest, pic->w, pic->color, 255, ROW_ADD );
+		else if( pic->alpha < 255 )
+			R_FillRow( dest, pic->w, pic->color, pic->alpha, ROW_BLEND );
+		else R_FillRow( dest, pic->w, pic->color, 255, ROW_COPY );
+	}
+}
+
+// the menu's background comes in tiles, from the left: do the pictures from first on cover
+// these lines, before any is seen through?
+static qboolean R_StripCovered( int first, int top, int bottom )
+{
+	int covered = 0;
+
+	for( int i = first; i < numpictures; i++ )
+	{
+		const picture_t *pic = &pictures[i];
+
+		if( pic->y >= bottom || pic->y + pic->h <= top )
+			continue;
+		if( pic->y > top || pic->y + pic->h < bottom || pic->x > covered || pic->transparent || pic->alpha < 255
+			|| pic->rendermode == kRenderTransAdd || pic->rendermode == kRenderScreenFadeModulate )
+			return false;
+		covered = Q_max( covered, pic->x + pic->w );
+		if( covered >= vid.width )
+			return true;
+	}
+
+	return false;
+}
+
+static void R_DrawPictureStrips( void *arg )
+{
+	int strip;
+
+	while(( strip = atomic_fetch_add( &nextstrip, 1 )) * PIC_STRIP < vid.height )
+	{
+		const int top = strip * PIC_STRIP, bottom = Q_min( top + PIC_STRIP, vid.height );
+		int       i = 0;
+
+		if( pictures[0].kind == PIC_KEEP && R_StripCovered( 1, top, bottom ))
+			i = 1;
+		for( ; i < numpictures; i++ )
+			R_DrawPicture( &pictures[i], top, bottom );
+	}
+}
+
+/*
+=============
+R_FinishPictures
+
+Draw what is queued
+=============
+*/
+void R_FinishPictures( void )
+{
+	int pixels = 0;
+
+	if( !numpictures )
+		return;
+
+	for( int i = 0; i < numpictures; i++ )
+		pixels += pictures[i].w * pictures[i].h;
+
+	if( pixels > 20000 ) // (a HUD alone isn't worth waking the others)
+	{
+		atomic_store( &nextstrip, 0 );
+		R_RunJob( R_DrawPictureStrips, NULL );
+	}
+	else
+	{
+		for( int i = 0; i < numpictures; i++ )
+			R_DrawPicture( &pictures[i], 0, vid.height );
+	}
+	numpictures = 0;
+}
+
+static picture_t *R_QueuePicture( pickind_t kind, int x, int y, int w, int h )
+{
+	if( numpictures == MAX_PICTURES )
+		R_FinishPictures();
+
+	if( vid.stale && kind != PIC_KEEP ) // first the last frame's
+	{
+		vid.stale = false;
+		R_QueuePicture( PIC_KEEP, 0, 0, vid.width, vid.height )->last = vid.last;
+	}
+
+	picture_t *pic = &pictures[numpictures++];
+
+	memset( pic, 0, sizeof( *pic ));
+	pic->kind = kind;
+	pic->x = x;
+	pic->y = y;
+	pic->w = w;
+	pic->h = h;
+	pic->rendermode = vid.rendermode;
+	pic->color = vid.color;
+	pic->alpha = vid.alpha;
+	return pic;
+}
+
+/*
+=============
 Draw_StretchPicImplementation
 =============
 */
@@ -300,24 +512,29 @@ static void R_DrawStretchPicImplementation( int x, int y, int w, int h, int s1, 
 	else
 		buffer = pic->pixels[0];
 
-	R_KeepPicture();
-
-	if( !transparent && skip == 0 && R_SmallPicture( pic, w, h, s1, t1, s2, t2 ))
-	{
-		buffer = pic->small.pixels;
-		for( int v = 0; v < height; v++ )
-			R_DrawRow( vid.buffer + ( y + v ) * vid.rowbytes + x, buffer + v * w, w, 0x10000, false );
+	if( w <= 0 || (int)height <= 0 )
 		return;
-	}
 
-	const uint fstep = (( s2 - s1 ) << 16 ) / w;
+	const qboolean small = !transparent && skip == 0 && R_SmallPicture( pic, w, h, s1, t1, s2, t2 );
+	picture_t      *p = R_QueuePicture( PIC_PICTURE, x, y, w, height );
 
-	for( int v = 0; v < height; v++ )
+	if( small )
 	{
-		const uint sv = ( skip + v ) * ( t2 - t1 ) / h + t1;
-
-		R_DrawRow( vid.buffer + ( y + v ) * vid.rowbytes + x, buffer + sv * pic->width + s1, w, fstep, transparent );
+		p->texels = pic->small.pixels;
+		p->pitch = w;
+		p->fstep = 0x10000;
+		p->th = p->ph = 1;
 	}
+	else
+	{
+		p->texels = buffer + t1 * pic->width + s1;
+		p->pitch = pic->width;
+		p->fstep = (( s2 - s1 ) << 16 ) / w;
+		p->skip = skip;
+		p->th = t2 - t1;
+		p->ph = h;
+	}
+	p->transparent = transparent;
 }
 
 void Draw_Fill( int x, int y, int w, int h );
@@ -351,53 +568,6 @@ void GAME_EXPORT R_DrawStretchPic( float x, float y, float w, float h, float s1,
 
 /*
 =============
-R_FillRow
-
-R_DrawRow with one colour: what doesn't change along the row is worked out before it. On
-Xen the whole screen is tinted, every frame
-=============
-*/
-static inline __attribute__(( always_inline )) uint4 R_FillPixels4( uint4 dst, const row_style_t style, uint4 color, const color8_t c, ushort8 left )
-{
-	if( style == ROW_COPY )
-		return color;
-	if( style == ROW_MODULATE )
-		return R_Color4( dst, c );
-	if( style == ROW_ADD )
-		return R_Add4( color, dst );
-	return PIXEL_OPAQUE | R_Pixels( R_RedBlue( dst ) * left + c.rb, R_AlphaGreen( dst ) * left + c.ag );
-}
-
-static inline __attribute__(( always_inline )) void R_FillRow( pixel_t *dest, int count, pixel_t color, const row_style_t style )
-{
-	const uint4   color4 = (uint4){ 0 } + color;
-	const uint    a = vid.alpha + ( vid.alpha >> 7 ); // as BLEND_ALPHA
-	const ushort8 left = (ushort8){ 0 } + (uint16_t)( 256 - a );
-	color8_t      c = R_SetColor8( color );
-	uint4         d = { 0 };
-
-	if( style == ROW_BLEND )
-	{
-		c.rb = R_RedBlue( color4 ) * (uint16_t)a + 0x80;
-		c.ag = R_AlphaGreen( color4 ) * (uint16_t)a + 0x80;
-	}
-
-	for( ; count >= 4; count -= 4, dest += 4 )
-	{
-		memcpy( &d, dest, sizeof( d ));
-		d = R_FillPixels4( d, style, color4, c, left );
-		memcpy( dest, &d, sizeof( d ));
-	}
-	if( count > 0 )
-	{
-		memcpy( &d, dest, count * sizeof( *dest ));
-		d = R_FillPixels4( d, style, color4, c, left );
-		memcpy( dest, &d, count * sizeof( *dest ));
-	}
-}
-
-/*
-=============
 Draw_Fill
 
 One colour over a rectangle: the HUD's bars, the console's background, and the
@@ -423,22 +593,7 @@ void Draw_Fill( int x, int y, int w, int h )
 	if( w <= 0 || h <= 0 || ( vid.alpha == 0 && vid.rendermode != kRenderScreenFadeModulate ))
 		return;
 
-	R_KeepPicture();
-
-	const pixel_t color = PIXEL_RGB( vid.rgba[0], vid.rgba[1], vid.rgba[2] );
-
-	for( int v = 0; v < h; v++ )
-	{
-		pixel_t *dest = vid.buffer + ( y + v ) * vid.rowbytes + x;
-
-		if( vid.rendermode == kRenderScreenFadeModulate )
-			R_FillRow( dest, w, color, ROW_MODULATE );
-		else if( vid.rendermode == kRenderTransAdd ) // (alpha is in the colour already: see _TriColor4f)
-			R_FillRow( dest, w, color, ROW_ADD );
-		else if( vid.alpha < 255 )
-			R_FillRow( dest, w, color, ROW_BLEND );
-		else R_FillRow( dest, w, color, ROW_COPY );
-	}
+	R_QueuePicture( PIC_FILL, x, y, w, h )->color = PIXEL_RGB( vid.rgba[0], vid.rgba[1], vid.rgba[2] );
 }
 
 /*

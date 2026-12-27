@@ -451,6 +451,7 @@ it first. A frame of the world is drawn all over, and does without
 */
 void R_KeepPicture( void )
 {
+	R_FinishPictures();
 	if( !vid.stale )
 		return;
 

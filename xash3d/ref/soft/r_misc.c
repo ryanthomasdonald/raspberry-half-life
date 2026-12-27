@@ -296,7 +296,10 @@ void R_SetupFrameQ( void )
 	// the world leaves no pixel as it was
 	if( FBitSet( RI.rvp.flags, RF_DRAW_WORLD ) && !FBitSet( RI.rvp.flags, RF_ONLY_CLIENTDRAW )
 		&& vrect.x <= 0 && vrect.y <= 0 && vrect.x + vrect.width >= vid.width && vrect.y + vrect.height >= vid.height )
+	{
+		R_FinishPictures(); // (none, as a rule)
 		vid.stale = false;
+	}
 	else R_KeepPicture();
 
 	d_viewbuffer = (void *)vid.buffer;
