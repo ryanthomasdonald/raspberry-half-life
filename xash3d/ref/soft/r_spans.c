@@ -200,9 +200,6 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 	const float   sdivz8 = c->sdivzstepu * 8, tdivz8 = c->tdivzstepu * 8, zi8 = c->zistepu * 8;
 	const float   du = (float)span->u, dv = (float)span->v;
 	const uint    alpha = c->alpha;
-	const qboolean turb = style == SPAN_TURB || style == SPAN_TURB_BLEND;
-	const int     *wave = c->turb;
-	const int     smask = width - 1, tmask = c->height - 1;
 	int           count = span->count;
 
 	float sdivz = c->sdivzorigin + dv * c->sdivzstepv + du * c->sdivzstepu;
@@ -262,8 +259,7 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 
 		// (sw_texfilt: which of the texels around it, by a pattern on the screen)
 #define SPAN_FILTER( x, i, c ) Q_max((( x + filter[( span->u + span->count - count + i ) & 1][span->v & 1][c] ) >> 16 ) - 1, 0 )
-#define SPAN_TEXEL( i ) ( style == SPAN_FILTERED ? texture[SPAN_FILTER( s, i, 0 ) + SPAN_FILTER( t, i, 1 ) * width] : turb ? \
-	texture[((( s + wave[( t >> 16 ) & ( CYCLE - 1 )] ) >> 16 ) & smask ) + ((( t + wave[( s >> 16 ) & ( CYCLE - 1 )] ) >> 16 ) & tmask ) * width] \
+#define SPAN_TEXEL( i ) ( style == SPAN_FILTERED ? texture[SPAN_FILTER( s, i, 0 ) + SPAN_FILTER( t, i, 1 ) * width] \
 	: texture[( s >> 16 ) + ( t >> 16 ) * width] )
 #define SPAN_PIXEL( i ) R_SpanPixel( &pdest[i], &pz[i], izi, SPAN_TEXEL( i ), style, alpha ); s += sstep; t += tstep; izi += izistep
 
@@ -282,11 +278,6 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 #undef SPAN_PIXEL
 #undef SPAN_TEXEL
 #undef SPAN_FILTER
-		if( turb )
-		{
-			s = snext;
-			t = tnext;
-		}
 		pdest += n;
 		pz += n;
 		count -= n;
@@ -411,6 +402,149 @@ static void R_SolidSpan( const spancmd_t *c, const spanitem_t *span )
 }
 #endif
 
+/*
+==============
+R_Texels8
+
+Eight pixels of a texture, evenly spaced. The masks: for one that repeats (or -1)
+==============
+*/
+static inline __attribute__(( always_inline )) void R_Texels8( uint4 texel[2], const pixel_t *skin, int width, uint s, uint t, uint sstep, uint tstep, int smask, int tmask )
+{
+#ifdef __ARM_NEON
+	static const uint32x4_t along = { 0, 1, 2, 3 };
+	const uint32x4_t s0 = vmlaq_n_u32( vdupq_n_u32( s ), along, sstep ), s1 = vaddq_u32( s0, vdupq_n_u32( sstep * 4 ));
+	const uint32x4_t t0 = vmlaq_n_u32( vdupq_n_u32( t ), along, tstep ), t1 = vaddq_u32( t0, vdupq_n_u32( tstep * 4 ));
+	uint16x8_t si = vuzp2q_u16( vreinterpretq_u16_u32( s0 ), vreinterpretq_u16_u32( s1 ));
+	uint16x8_t ti = vuzp2q_u16( vreinterpretq_u16_u32( t0 ), vreinterpretq_u16_u32( t1 ));
+
+	if( smask != -1 )
+	{
+		si = vandq_u16( si, vdupq_n_u16( smask ));
+		ti = vandq_u16( ti, vdupq_n_u16( tmask ));
+	}
+	const uint16x4_t w = vdup_n_u16( width );
+	const uint64x2_t lo = vreinterpretq_u64_u32( vmlal_u16( vmovl_u16( vget_low_u16( si )), vget_low_u16( ti ), w ));
+	const uint64x2_t hi = vreinterpretq_u64_u32( vmlal_u16( vmovl_u16( vget_high_u16( si )), vget_high_u16( ti ), w ));
+	const uint64_t x[4] = { vgetq_lane_u64( lo, 0 ), vgetq_lane_u64( lo, 1 ), vgetq_lane_u64( hi, 0 ), vgetq_lane_u64( hi, 1 ) };
+
+#define TEXELS2( i ) ( skin[(uint32_t)x[i]] | (uint64_t)skin[x[i] >> 32] << 32 )
+	texel[0] = (uint4)(long2){ TEXELS2( 0 ), TEXELS2( 1 ) };
+	texel[1] = (uint4)(long2){ TEXELS2( 2 ), TEXELS2( 3 ) };
+#undef TEXELS2
+#else
+	for( int j = 0; j < 8; j++, s += sstep, t += tstep )
+		texel[j >> 2][j & 3] = skin[( s >> 16 & smask ) + ( t >> 16 & tmask ) * width];
+#endif
+}
+
+/*
+==============
+R_WaterStyle
+
+R_SpanStyle for liquids. Each pixel looks into the texture where the waves have moved it:
+that is worked out every 8 pixels too, and is straight between them. The waves are long:
+only in the distance, where 8 pixels are a good part of one, it is every pixel's own
+==============
+*/
+#define WAVE_FAR ( 16 << 16 ) // texels in 8 pixels: an eighth of a wave
+
+static inline __attribute__(( always_inline )) void R_WaterStyle( const spancmd_t *c, const spanitem_t *span, const qboolean blend )
+{
+	pixel_t       *pdest = d_viewbuffer + r_screenwidth * span->v + span->u;
+	const short   *pz = d_pzbuffer + d_zwidth * span->v + span->u;
+	const pixel_t *texture = c->texture;
+	const int     width = c->width, smask = width - 1, tmask = c->height - 1;
+	const int     *wave = c->turb;
+	const float   du = (float)span->u, dv = (float)span->v;
+	const uint    izistep = (int)( c->zistepu * 0x8000 * 0x10000 );
+	int           count = span->count;
+
+	float sdivz = c->sdivzorigin + dv * c->sdivzstepv + du * c->sdivzstepu;
+	float tdivz = c->tdivzorigin + dv * c->tdivzstepv + du * c->tdivzstepu;
+	float zi = c->ziorigin + dv * c->zistepv + du * c->zistepu;
+	uint  izi = (int)( zi * 0x8000 * 0x10000 );
+	float z = (float)0x10000 / zi;
+	int   s = (int)( sdivz * z ) + c->sadjust, t = (int)( tdivz * z ) + c->tadjust;
+
+	s = bound( 0, s, c->smax );
+	t = bound( 0, t, c->tmax );
+
+#define WAVE_S( s, t ) (( s ) + wave[( t ) >> 16 & ( CYCLE - 1 )] )
+#define WAVE_T( s, t ) (( t ) + wave[( s ) >> 16 & ( CYCLE - 1 )] )
+	int ws = WAVE_S( s, t ), wt = WAVE_T( s, t );
+
+	for( ; count > 0; count -= 8, pdest += 8, pz += 8, izi += izistep * 8 )
+	{
+		const int   n = Q_min( count, 8 );
+		const float ahead = count > 8 ? 8.0f : (float)( n - 1 ); // (the last ones: to the last itself)
+
+		sdivz += c->sdivzstepu * ahead;
+		tdivz += c->tdivzstepu * ahead;
+		zi += c->zistepu * ahead;
+		z = (float)0x10000 / zi;
+
+		int snext = (int)( sdivz * z ) + c->sadjust, tnext = (int)( tdivz * z ) + c->tadjust;
+
+		snext = snext > c->smax ? c->smax : snext < 8 ? 8 : snext;
+		tnext = tnext > c->tmax ? c->tmax : tnext < 8 ? 8 : tnext;
+
+		const int      ws2 = WAVE_S( snext, tnext ), wt2 = WAVE_T( snext, tnext );
+		const qboolean far = abs( snext - s ) > WAVE_FAR || abs( tnext - t ) > WAVE_FAR;
+		uint4          texel[2] = { 0 };
+
+		if( count > 8 && !far )
+			R_Texels8( texel, texture, width, ws, wt, ( ws2 - ws ) >> 3, ( wt2 - wt ) >> 3, smask, tmask );
+		else
+		{
+			const int parts = count > 8 ? 8 : Q_max( n - 1, 1 );
+			const int sstep = far ? ( snext - s ) / parts : ( ws2 - ws ) / parts, tstep = far ? ( tnext - t ) / parts : ( wt2 - wt ) / parts;
+			pixel_t   some[8] = { 0 };
+
+			for( int i = 0; i < n; i++ )
+			{
+				const int si = far ? WAVE_S( s + i * sstep, t + i * tstep ) : ws + i * sstep;
+				const int ti = far ? WAVE_T( s + i * sstep, t + i * tstep ) : wt + i * tstep;
+
+				some[i] = texture[( si >> 16 & smask ) + ( ti >> 16 & tmask ) * width];
+			}
+			memcpy( texel, some, sizeof( some ));
+		}
+		s = snext;
+		t = tnext;
+		ws = ws2;
+		wt = wt2;
+
+		if( n < 8 )
+		{
+			for( int i = 0; i < n; i++ )
+				R_SpanPixel( &pdest[i], (short *)&pz[i], izi + i * izistep, texel[i >> 2][i & 3], blend ? SPAN_TURB_BLEND : SPAN_TURB, c->alpha );
+			return;
+		}
+
+		if( blend )
+		{
+			const uint4  z0 = { izi, izi + izistep, izi + 2 * izistep, izi + 3 * izistep }, z1 = z0 + 4 * izistep;
+			const uint4  alpha = (uint4){ 0 } + c->alpha;
+			short8       there;
+			uint4        was[2];
+
+			memcpy( &there, pz, sizeof( there ));
+			memcpy( was, pdest, sizeof( was ));
+
+			const short8 seen = (short8)( __builtin_shuffle((short8)z0, (short8)z1, (short8){ 1, 3, 5, 7, 9, 11, 13, 15 } ) >= there );
+			const uint4  seen0 = (uint4)__builtin_shuffle( seen, (short8){ 0, 0, 1, 1, 2, 2, 3, 3 } ) & (uint4)( texel[0] != TRANSPARENT_COLOR );
+			const uint4  seen1 = (uint4)__builtin_shuffle( seen, (short8){ 4, 4, 5, 5, 6, 6, 7, 7 } ) & (uint4)( texel[1] != TRANSPARENT_COLOR );
+
+			texel[0] = ( R_Blend4( alpha, texel[0], was[0] ) & seen0 ) | ( was[0] & ~seen0 );
+			texel[1] = ( R_Blend4( alpha, texel[1], was[1] ) & seen1 ) | ( was[1] & ~seen1 );
+		}
+		memcpy( pdest, texel, sizeof( texel ));
+	}
+#undef WAVE_S
+#undef WAVE_T
+}
+
 static void R_DrawFlatSpan( const spancmd_t *c, const spanitem_t *span )
 {
 	pixel_t   *pdest = d_viewbuffer + r_screenwidth * span->v + span->u;
@@ -435,8 +569,8 @@ static void R_DrawSurfaceSpan( const spancmd_t *c, const spanitem_t *span )
 	case SPAN_ALPHA: R_SpanStyle( c, span, SPAN_ALPHA ); break;
 	case SPAN_BLEND: R_SpanStyle( c, span, SPAN_BLEND ); break;
 	case SPAN_ADD: R_SpanStyle( c, span, SPAN_ADD ); break;
-	case SPAN_TURB: R_SpanDepth( c, span ); R_SpanStyle( c, span, SPAN_TURB ); break;
-	case SPAN_TURB_BLEND: R_SpanStyle( c, span, SPAN_TURB_BLEND ); break;
+	case SPAN_TURB: R_SpanDepth( c, span ); R_WaterStyle( c, span, false ); break;
+	case SPAN_TURB_BLEND: R_WaterStyle( c, span, true ); break;
 	case SPAN_SKY: break;
 	}
 }
@@ -530,29 +664,6 @@ here, not 16
 Up to seven pixels past its end are read, and written as they were
 ==============
 */
-static inline __attribute__(( always_inline )) void R_Texels8( uint4 texel[2], const pixel_t *skin, int width, uint s, uint t, uint sstep, uint tstep )
-{
-#ifdef __ARM_NEON
-	static const uint32x4_t along = { 0, 1, 2, 3 };
-	const uint32x4_t s0 = vmlaq_n_u32( vdupq_n_u32( s ), along, sstep ), s1 = vaddq_u32( s0, vdupq_n_u32( sstep * 4 ));
-	const uint32x4_t t0 = vmlaq_n_u32( vdupq_n_u32( t ), along, tstep ), t1 = vaddq_u32( t0, vdupq_n_u32( tstep * 4 ));
-	const uint16x8_t si = vuzp2q_u16( vreinterpretq_u16_u32( s0 ), vreinterpretq_u16_u32( s1 ));
-	const uint16x8_t ti = vuzp2q_u16( vreinterpretq_u16_u32( t0 ), vreinterpretq_u16_u32( t1 ));
-	const uint16x4_t w = vdup_n_u16( width );
-	const uint64x2_t lo = vreinterpretq_u64_u32( vmlal_u16( vmovl_u16( vget_low_u16( si )), vget_low_u16( ti ), w ));
-	const uint64x2_t hi = vreinterpretq_u64_u32( vmlal_u16( vmovl_u16( vget_high_u16( si )), vget_high_u16( ti ), w ));
-	const uint64_t x[4] = { vgetq_lane_u64( lo, 0 ), vgetq_lane_u64( lo, 1 ), vgetq_lane_u64( hi, 0 ), vgetq_lane_u64( hi, 1 ) };
-
-#define TEXELS2( i ) ( skin[(uint32_t)x[i]] | (uint64_t)skin[x[i] >> 32] << 32 )
-	texel[0] = (uint4)(long2){ TEXELS2( 0 ), TEXELS2( 1 ) };
-	texel[1] = (uint4)(long2){ TEXELS2( 2 ), TEXELS2( 3 ) };
-#undef TEXELS2
-#else
-	for( int j = 0; j < 8; j++, s += sstep, t += tstep )
-		texel[j >> 2][j & 3] = skin[( s >> 16 ) + ( t >> 16 ) * width];
-#endif
-}
-
 // each byte times light + 1, / 256, rounded. The light twice, for two pixels
 static inline __attribute__(( always_inline )) byte16 R_Shine4( uint4 p, uint64_t light )
 {
@@ -610,7 +721,7 @@ static inline __attribute__(( always_inline )) void R_GlowRow( const tricmd_t *c
 				some[j] = c->skin[( ss >> 16 ) + ( tt >> 16 ) * c->width];
 			memcpy( texel, some, sizeof( some ));
 		}
-		else R_Texels8( texel, c->skin, c->width, s, t, sstep, tstep );
+		else R_Texels8( texel, c->skin, c->width, s, t, sstep, tstep, -1, -1 );
 
 		if( depth )
 		{
