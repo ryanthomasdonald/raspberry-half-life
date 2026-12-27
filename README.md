@@ -18,7 +18,8 @@ and [Raspberry Quake](https://github.com/ryanthomasdonald/raspberry-quake).
 > (800x600; measured before the renderer went from 16-bit to full colour). On a
 > PC build of the same code every campaign map loads and renders, and saves
 > (including ones made by Half-Life on a PC) load. The campaign is still to be
-> played through on a Pi. The **Pi 5** has its own image, not yet run on one.
+> played through on a Pi. The **Pi 5** has its own
+> image, which runs too.
 
 ## Quick start
 

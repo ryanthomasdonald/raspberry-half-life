@@ -167,6 +167,7 @@ file_t *FS_Open( const char *filepath, const char *mode, qboolean gamedironly )
 		{
 			CG_Begin();
 			FS_CreatePath( real_path );
+			CG_FoldersChanged();
 			CG_End();
 		}
 		return FS_SysOpen( real_path, mode );
@@ -213,7 +214,10 @@ int FS_Close( file_t *file )
 
 #if XASH_RPI
 	if( file->write_guard )
+	{
+		CG_FoldersChanged();
 		CG_End();
+	}
 #endif // XASH_RPI
 
 	if( file->ztk )

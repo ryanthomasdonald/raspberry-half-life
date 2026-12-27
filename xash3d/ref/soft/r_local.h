@@ -416,6 +416,8 @@ typedef enum
 typedef enum
 {
 	SPAN_SOLID,
+	SPAN_FILTERED,        // sw_texfilt
+	SPAN_FLAT,            // one colour
 	SPAN_SKY,
 	SPAN_ALPHA,           // with holes
 	SPAN_BLEND,
@@ -540,7 +542,7 @@ static inline uint LinearGammaTable( uint b )
 #define WORLDMODEL ( gp_cl->models[1] )
 
 // todo: gl_cull.c
-#define R_CullModel( ... ) 0
+qboolean R_CullModel( const cl_entity_t *e, const vec3_t absmin, const vec3_t absmax );
 
 // softrender defs
 
@@ -600,7 +602,6 @@ static inline uint LinearGammaTable( uint b )
 #define MINEDGES         NUMSTACKEDGES
 #define NUMSTACKSURFACES 2000
 #define MINSURFACES      NUMSTACKSURFACES
-#define MAXSPANS         24000 // rarely run out, so that a frame is drawn in one go
 
 // flags in finalvert_t.flags
 #define ALIAS_LEFT_CLIP    0x0001
@@ -794,44 +795,30 @@ typedef struct surfcache_s
 } surfcache_t;
 
 // !!! if this is changed, it must be changed in asm_draw.h too !!!
-typedef struct espan_s
-{
-	int            u, v, count;
-	struct espan_s *pnext;
-} espan_t;
 
 
 // FIXME: compress, make a union if that will help
 // insubmodel is only 1, flags is fewer than 32, spanstate could be a byte
 typedef struct surf_s
 {
-	struct surf_s  *next;                   // active surface stack in r_edge.c
-	struct surf_s  *prev;                   // used in r_edge.c for active surf stack
-	struct espan_s *spans;                  // pointer to linked list of spans to draw
 	int            key;                     // sorting key (BSP order)
-	int            last_u;                  // set during tracing
-	int            spanstate;               // 0 = not in span
-	// 1 = in span
-	// -1 = in inverted span (end before
-	//  start)
-	int         flags;                                      // currentface flags
-	msurface_t  *msurf;
-	cl_entity_t *entity;
-	float       nearzi;                             // nearest 1/z on surface, for mipmapping
-	qboolean    insubmodel;
-	float       d_ziorigin, d_zistepu, d_zistepv;
-
-	int         pad[2];                                     // to 64 bytes
+	int            cmd;                     // what its spans are drawn with (R_QueueSpans), or -1
+	int            flags;                   // currentface flags
+	msurface_t     *msurf;
+	cl_entity_t    *entity;
+	float          nearzi;                  // nearest 1/z on surface, for mipmapping
+	qboolean       insubmodel;
+	float          d_ziorigin, d_zistepu, d_zistepv;
 } surf_t;
 
 // !!! if this is changed, it must be changed in asm_draw.h too !!!
 typedef struct edge_s
 {
-	fixed16_t      u;
+	fixed16_t      u;                       // at its first line, 20 bits of fraction
 	fixed16_t      u_step;
-	struct edge_s  *prev, *next;
-	unsigned short surfs[2];
-	struct edge_s  *nextremove;
+	struct edge_s  *next;                   // starting on the same line, further right
+	unsigned short surfs[2];                // it ends the first and starts the second
+	short          first, last;             // lines it crosses (-1: none)
 	float          nearzi;
 	medge16_t      *owner;
 } edge_t;
@@ -849,7 +836,9 @@ extern float           r_aliasuvscale;  // scale-up factor for screen u and v
 
 extern affinetridesc_t r_affinetridesc;
 
-void D_DrawSurfaces( void );
+void D_StartSurfaces( void );
+void D_DrawSurface( surf_t *s );
+void D_EndSurfaces( void );
 void R_DrawParticle( void );
 void D_ViewChanged( void );
 
@@ -881,15 +870,38 @@ extern fixed16_t   sadjust, tadjust;
 extern fixed16_t   bbextents, bbextentt;
 
 
-void D_DrawSpans16( espan_t *pspans );
-void D_DrawZSpans( espan_t *pspans );
 
 //
 // r_spans.c
 //
 extern convar_t sw_threads;
 extern unsigned int r_spanbatch;
-void R_QueueSpans( const espan_t *spans, span_style_t style, int alpha, int height );
+// the screen is drawn in strips of 16 lines
+#define STRIP_SHIFT 4
+#define MAX_STRIPS  (( MAXHEIGHT >> STRIP_SHIFT ) + 1 )
+
+// one thing in one strip: a span of a surface, or (count -1) a triangle's share
+typedef struct
+{
+	int   cmd;
+	short u, v, count, strip;
+} spanitem_t;
+
+// a band of the world's spans, from the top. cmd is a number in surfaces[]
+typedef struct
+{
+	spanitem_t *items;
+	int        numitems, maxitems;
+	int        first;                  // line
+	int        strips[MAX_STRIPS + 1]; // where each strip starts
+} scanspans_t;
+
+int R_QueueSpans( span_style_t style, int alpha, int height, pixel_t color );
+void R_QueueItem( int cmd, int u, int v, int count, int strip );
+void R_StartWorld( scanspans_t *const *out, int numbands, int stripseach, int numsurfs );
+void R_SetWorldSurface( int num, int cmd );
+void R_EndWorld( void );
+void R_RunJob( void (*job)( void *arg ), void *arg );
 void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalvert_t *c );
 void R_FlushSpans( void );
 void R_KickSpans( void );
@@ -958,7 +970,6 @@ extern int    r_numallocatededges;
 extern edge_t *r_edges, *edge_p, *edge_max;
 
 extern edge_t *newedges[MAXHEIGHT];
-extern edge_t *removeedges[MAXHEIGHT];
 
 extern int    r_viewcluster, r_oldviewcluster;
 
@@ -968,7 +979,6 @@ extern int    r_clipflags;
 
 extern convar_t sw_clearcolor;
 extern convar_t sw_drawflat;
-extern convar_t sw_draworder;
 extern convar_t sw_maxedges;
 extern convar_t sw_mipcap;
 extern convar_t sw_mipscale;
@@ -1037,7 +1047,9 @@ static inline void R_SurfacePatch( void ) {
 }
 void R_BeginEdgeFrame( void );
 void R_RenderWorld( void );
-void R_ScanEdges( void );
+void R_ScanWorld( void );
+void R_ScanModel( void );
+void R_ShutdownScan( void );
 
 
 //

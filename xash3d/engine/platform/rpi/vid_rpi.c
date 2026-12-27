@@ -80,7 +80,7 @@ static void VID_StatsLines( void )
 	LINE( "GAME", white, "%dX%d", vid_rpi.width, vid_rpi.height );
 	LINE( "FIT", white, "%s", i->img_w == vid_rpi.width && i->img_h == vid_rpi.height ? "1:1 NATIVE" : i->filtered ? "BLENDED" : "INTEGER" );
 	LINE( "IMAGE", white, "%dX%d AT %d,%d", i->img_w, i->img_h, i->off_x, i->off_y );
-	LINE( "PRESENT", white, "%s, %s", t.buffered ? "BUFFERED" : "DIRECT", i->vsync ? "VSYNC" : "NO VSYNC" );
+	LINE( "PRESENT", white, "%s, %s", i->hardware ? "HARDWARE" : t.buffered ? "BUFFERED" : "DIRECT", i->vsync ? "VSYNC" : "NO VSYNC" );
 #undef LINE
 	rst_set_video( l, n );
 }
@@ -260,7 +260,14 @@ void SW_UnlockBuffer( void )
 		int w = 0, h = 0;
 		const uint32_t *panel = rst_panel( &w, &h );
 
+		static unsigned serial;
+
 		rv_set_overlay( panel, w, h );
+		if( serial != rst_panel_serial( ))
+		{
+			serial = rst_panel_serial();
+			rv_overlay_changed();
+		}
 	}
 
 	if( cls.state != ca_active && cls.state != ca_disconnected )

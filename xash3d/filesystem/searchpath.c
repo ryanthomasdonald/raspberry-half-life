@@ -528,6 +528,7 @@ void FS_LoadGameInfo( uint32_t flags, const char *language )
 		{
 			CG_Begin();
 			FS_CreatePath( buf );
+			CG_FoldersChanged();
 			CG_End();
 		}
 #else // !XASH_RPI

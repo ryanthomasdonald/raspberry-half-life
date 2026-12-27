@@ -31,21 +31,8 @@ surf_t *surfaces, *surface_p, *surf_max;
 // surfaces[1] is the background, and is used as the active surface stack
 
 edge_t       *newedges[MAXHEIGHT];
-edge_t       *removeedges[MAXHEIGHT];
-
-espan_t      *span_p, *max_span_p;
 
 int          r_currentkey;
-
-int          current_iv;
-
-static int edge_head_u_shift20, edge_tail_u_shift20;
-
-static void (*pdrawfunc)( void );
-
-static edge_t edge_head, edge_tail, edge_aftertail, edge_sentinel;
-
-static float fv;
 
 static int   miplevel;
 
@@ -55,27 +42,12 @@ float        scale_for_mip;
 extern void R_RotateBmodel( void );
 extern void R_TransformFrustum( void );
 
-
-
-void R_GenerateSpans( void );
-void R_GenerateSpansBackward( void );
-
-void R_LeadingEdge( edge_t *edge );
-void R_LeadingEdgeBackwards( edge_t *edge );
-void R_TrailingEdge( surf_t *surf, edge_t *edge );
-
-
-/*
-===============================================================================
-
-EDGE SCANNING
-
-===============================================================================
-*/
-
 /*
 ==============
 R_BeginEdgeFrame
+
+An empty list of edges and surfaces, to be filled by R_RenderFace and
+R_RenderBmodelFace, and then scanned by r_scan.c
 ==============
 */
 void R_BeginEdgeFrame( void )
@@ -85,595 +57,17 @@ void R_BeginEdgeFrame( void )
 
 	surface_p = &surfaces[2]; // background is surface 1,
 	//  surface 0 is a dummy
-	surfaces[1].spans = NULL; // no background spans yet
 	surfaces[1].flags = 0;    // SURF_DRAWBACKGROUND;
+	surfaces[1].msurf = NULL;
+	surfaces[1].insubmodel = false;
+	surfaces[1].d_ziorigin = surfaces[1].d_zistepu = surfaces[1].d_zistepv = 0.0f;
 
 // put the background behind everything in the world
-	if( sw_draworder.value )
-	{
-		pdrawfunc = R_GenerateSpansBackward;
-		surfaces[1].key = 0;
-		r_currentkey = 1;
-	}
-	else
-	{
-		pdrawfunc = R_GenerateSpans;
-		surfaces[1].key = 0x7FFfFFFF;
-		r_currentkey = 0;
-	}
+	surfaces[1].key = 0x7FFfFFFF;
+	r_currentkey = 0;
 
-// FIXME: set with memset
-	for( int v = RI.vrect.y; v < RI.vrectbottom; v++ )
-	{
-		newedges[v] = removeedges[v] = NULL;
-	}
+	memset( &newedges[RI.vrect.y], 0, ( RI.vrectbottom - RI.vrect.y ) * sizeof( newedges[0] ));
 }
-
-/*
-==============
-R_InsertNewEdges
-
-Adds the edges in the linked list edgestoadd, adding them to the edges in the
-linked list edgelist.  edgestoadd is assumed to be sorted on u, and non-empty (this is actually newedges[v]).  edgelist is assumed to be sorted on u, with a
-sentinel at the end (actually, this is the active edge table starting at
-edge_head.next).
-==============
-*/
-static void R_InsertNewEdges( edge_t *edgestoadd, edge_t *edgelist )
-{
-	edge_t *next_edge;
-
-	do
-	{
-		next_edge = edgestoadd->next;
-edgesearch:
-		if( !edgelist )
-		{
-			//	gEngfuncs.Con_Printf("NULL edgelist!\n");
-			// return;
-		}
-		if( edgelist->u >= edgestoadd->u )
-			goto addedge;
-		edgelist = edgelist->next;
-		if( edgelist->u >= edgestoadd->u )
-			goto addedge;
-		edgelist = edgelist->next;
-		if( edgelist->u >= edgestoadd->u )
-			goto addedge;
-		edgelist = edgelist->next;
-		if( edgelist->u >= edgestoadd->u )
-			goto addedge;
-		edgelist = edgelist->next;
-		goto edgesearch;
-
-		// insert edgestoadd before edgelist
-addedge:
-		edgestoadd->next = edgelist;
-		edgestoadd->prev = edgelist->prev;
-		edgelist->prev->next = edgestoadd;
-		edgelist->prev = edgestoadd;
-	}
-	while(( edgestoadd = next_edge ) != NULL );
-}
-
-/*
-==============
-R_RemoveEdges
-==============
-*/
-static void R_RemoveEdges( edge_t *pedge )
-{
-
-	do
-	{
-		pedge->next->prev = pedge->prev;
-		pedge->prev->next = pedge->next;
-	}
-	while(( pedge = pedge->nextremove ) != NULL );
-}
-
-/*
-==============
-R_StepActiveU
-==============
-*/
-static void R_StepActiveU( edge_t *pedge )
-{
-	edge_t *pnext_edge, *pwedge;
-
-	while( 1 )
-	{
-nextedge:
-		pedge->u += pedge->u_step;
-		if( pedge->u < pedge->prev->u )
-			goto pushback;
-		pedge = pedge->next;
-
-		pedge->u += pedge->u_step;
-		if( pedge->u < pedge->prev->u )
-			goto pushback;
-		pedge = pedge->next;
-
-		pedge->u += pedge->u_step;
-		if( pedge->u < pedge->prev->u )
-			goto pushback;
-		pedge = pedge->next;
-
-		pedge->u += pedge->u_step;
-		if( pedge->u < pedge->prev->u )
-			goto pushback;
-		pedge = pedge->next;
-
-		goto nextedge;
-
-pushback:
-		if( pedge == &edge_aftertail )
-			return;
-
-		// push it back to keep it sorted
-		pnext_edge = pedge->next;
-
-		// pull the edge out of the edge list
-		pedge->next->prev = pedge->prev;
-		pedge->prev->next = pedge->next;
-
-		// find out where the edge goes in the edge list
-		pwedge = pedge->prev->prev;
-		//	if( !pwedge )
-		//	return;
-
-		while( pwedge->u > pedge->u )
-		{
-			pwedge = pwedge->prev;
-			// if( !pwedge )
-			// return;
-		}
-
-		// put the edge back into the edge list
-		pedge->next = pwedge->next;
-		pedge->prev = pwedge;
-		pedge->next->prev = pedge;
-		pwedge->next = pedge;
-
-		pedge = pnext_edge;
-		if( pedge == &edge_tail )
-			return;
-	}
-}
-
-/*
-==============
-R_CleanupSpan
-==============
-*/
-static void R_CleanupSpan( void )
-{
-// now that we've reached the right edge of the screen, we're done with any
-// unfinished surfaces, so emit a span for whatever's on top
-	surf_t *surf = surfaces[1].next;
-	int    iu = edge_tail_u_shift20;
-	if( iu > surf->last_u )
-	{
-		espan_t *span = span_p++;
-		span->u = surf->last_u;
-		span->count = iu - span->u;
-		span->v = current_iv;
-		span->pnext = surf->spans;
-		surf->spans = span;
-	}
-
-// reset spanstate for all surfaces in the surface stack
-	do
-	{
-		surf->spanstate = 0;
-		surf = surf->next;
-	}
-	while( surf != &surfaces[1] );
-}
-
-
-/*
-==============
-R_LeadingEdgeBackwards
-==============
-*/
-void R_LeadingEdgeBackwards( edge_t *edge )
-{
-	surf_t *surf2;
-	int    iu;
-
-// it's adding a new surface in, so find the correct place
-	surf_t *surf = &surfaces[edge->surfs[1]];
-
-// don't start a span if this is an inverted span, with the end
-// edge preceding the start edge (that is, we've already seen the
-// end edge)
-	if( ++surf->spanstate == 1 )
-	{
-		surf2 = surfaces[1].next;
-
-		if( surf->key > surf2->key )
-			goto newtop;
-
-		// if it's two surfaces on the same plane, the one that's already
-		// active is in front, so keep going unless it's a bmodel
-		if( surf->insubmodel && ( surf->key == surf2->key ))
-		{
-			// must be two bmodels in the same leaf; don't care, because they'll
-			// never be farthest anyway
-			goto newtop;
-		}
-
-continue_search:
-
-		do
-		{
-			surf2 = surf2->next;
-		}
-		while( surf->key < surf2->key );
-
-		if( surf->key == surf2->key )
-		{
-			// if it's two surfaces on the same plane, the one that's already
-			// active is in front, so keep going unless it's a bmodel
-			if( !surf->insubmodel )
-				goto continue_search;
-
-			// must be two bmodels in the same leaf; don't care which is really
-			// in front, because they'll never be farthest anyway
-		}
-
-		goto gotposition;
-
-newtop:
-		// emit a span (obscures current top)
-		iu = edge->u >> 20;
-
-		if( iu > surf2->last_u )
-		{
-			espan_t *span = span_p++;
-			span->u = surf2->last_u;
-			span->count = iu - span->u;
-			span->v = current_iv;
-			span->pnext = surf2->spans;
-			surf2->spans = span;
-		}
-
-		// set last_u on the new span
-		surf->last_u = iu;
-
-gotposition:
-		// insert before surf2
-		surf->next = surf2;
-		surf->prev = surf2->prev;
-		surf2->prev->next = surf;
-		surf2->prev = surf;
-	}
-}
-
-
-/*
-==============
-R_TrailingEdge
-==============
-*/
-void R_TrailingEdge( surf_t *surf, edge_t *edge )
-{
-// don't generate a span if this is an inverted span, with the end
-// edge preceding the start edge (that is, we haven't seen the
-// start edge yet)
-	if( --surf->spanstate == 0 )
-	{
-		if( surf == surfaces[1].next )
-		{
-			// emit a span (current top going away)
-			int iu = edge->u >> 20;
-			if( iu > surf->last_u )
-			{
-				espan_t *span = span_p++;
-				span->u = surf->last_u;
-				span->count = iu - span->u;
-				span->v = current_iv;
-				span->pnext = surf->spans;
-				surf->spans = span;
-			}
-
-			// set last_u on the surface below
-			surf->next->last_u = iu;
-		}
-
-		surf->prev->next = surf->next;
-		surf->next->prev = surf->prev;
-	}
-}
-
-/*
-==============
-R_LeadingEdge
-==============
-*/
-void R_LeadingEdge( edge_t *edge )
-{
-	espan_t *span;
-	surf_t  *surf, *surf2;
-	int     iu;
-	float   fu, newzi, testzi, newzitop, newzibottom;
-
-	if( edge->surfs[1] )
-	{
-		// it's adding a new surface in, so find the correct place
-		surf = &surfaces[edge->surfs[1]];
-
-		// don't start a span if this is an inverted span, with the end
-		// edge preceding the start edge (that is, we've already seen the
-		// end edge)
-		if( ++surf->spanstate == 1 )
-		{
-			surf2 = surfaces[1].next;
-
-			if( surf->key < surf2->key )
-				goto newtop;
-
-			// if it's two surfaces on the same plane, the one that's already
-			// active is in front, so keep going unless it's a bmodel
-			if( surf->insubmodel && ( surf->key == surf2->key ))
-			{
-				// must be two bmodels in the same leaf; sort on 1/z
-				fu = (float)( edge->u - 0xFFFFF ) * ( 1.0f / 0x100000 );
-				newzi = surf->d_ziorigin + fv * surf->d_zistepv
-					+ fu * surf->d_zistepu;
-				newzibottom = newzi * 0.99f;
-
-				testzi = surf2->d_ziorigin + fv * surf2->d_zistepv
-					 + fu * surf2->d_zistepu;
-
-				if( newzibottom >= testzi )
-				{
-					goto newtop;
-				}
-
-				newzitop = newzi * 1.01f;
-				if( newzitop >= testzi )
-				{
-					if( surf->d_zistepu >= surf2->d_zistepu )
-					{
-						goto newtop;
-					}
-				}
-			}
-
-continue_search:
-
-			do
-			{
-				surf2 = surf2->next;
-			}
-			while( surf->key > surf2->key );
-
-			if( surf->key == surf2->key )
-			{
-				// if it's two surfaces on the same plane, the one that's already
-				// active is in front, so keep going unless it's a bmodel
-				if( !surf->insubmodel )
-					goto continue_search;
-
-				// must be two bmodels in the same leaf; sort on 1/z
-				fu = (float)( edge->u - 0xFFFFF ) * ( 1.0f / 0x100000 );
-				newzi = surf->d_ziorigin + fv * surf->d_zistepv
-					+ fu * surf->d_zistepu;
-				newzibottom = newzi * 0.99f;
-
-				testzi = surf2->d_ziorigin + fv * surf2->d_zistepv
-					 + fu * surf2->d_zistepu;
-
-				if( newzibottom >= testzi )
-				{
-					goto gotposition;
-				}
-
-				newzitop = newzi * 1.01f;
-				if( newzitop >= testzi )
-				{
-					if( surf->d_zistepu >= surf2->d_zistepu )
-					{
-						goto gotposition;
-					}
-				}
-
-				goto continue_search;
-			}
-
-			goto gotposition;
-
-newtop:
-			// emit a span (obscures current top)
-			iu = edge->u >> 20;
-
-			if( iu > surf2->last_u )
-			{
-				span = span_p++;
-				span->u = surf2->last_u;
-				span->count = iu - span->u;
-				span->v = current_iv;
-				span->pnext = surf2->spans;
-				surf2->spans = span;
-			}
-
-			// set last_u on the new span
-			surf->last_u = iu;
-
-gotposition:
-			// insert before surf2
-			surf->next = surf2;
-			surf->prev = surf2->prev;
-			surf2->prev->next = surf;
-			surf2->prev = surf;
-		}
-	}
-}
-
-
-/*
-==============
-R_GenerateSpans
-==============
-*/
-void R_GenerateSpans( void )
-{
-// clear active surfaces to just the background surface
-	surfaces[1].next = surfaces[1].prev = &surfaces[1];
-	surfaces[1].last_u = edge_head_u_shift20;
-
-// generate spans
-	for( edge_t *edge = edge_head.next; edge != &edge_tail; edge = edge->next )
-	{
-		if( edge->surfs[0] )
-		{
-			// it has a left surface, so a surface is going away for this span
-			surf_t *surf = &surfaces[edge->surfs[0]];
-
-			R_TrailingEdge( surf, edge );
-
-			if( !edge->surfs[1] )
-				continue;
-		}
-
-		R_LeadingEdge( edge );
-	}
-
-	R_CleanupSpan();
-}
-
-/*
-==============
-R_GenerateSpansBackward
-==============
-*/
-void R_GenerateSpansBackward( void )
-{
-// clear active surfaces to just the background surface
-	surfaces[1].next = surfaces[1].prev = &surfaces[1];
-	surfaces[1].last_u = edge_head_u_shift20;
-
-// generate spans
-	for( edge_t *edge = edge_head.next; edge != &edge_tail; edge = edge->next )
-	{
-		if( edge->surfs[0] )
-			R_TrailingEdge( &surfaces[edge->surfs[0]], edge );
-
-		if( edge->surfs[1] )
-			R_LeadingEdgeBackwards( edge );
-	}
-
-	R_CleanupSpan();
-}
-
-
-/*
-==============
-R_ScanEdges
-
-Input:
-newedges[] array
-	this has links to edges, which have links to surfaces
-
-Output:
-Each surface has a linked list of its visible spans
-==============
-*/
-void R_ScanEdges( void )
-{
-	int  iv;
-	static byte basespans[MAXSPANS * sizeof( espan_t ) + CACHE_SIZE];
-
-	espan_t *basespan_p = (espan_t *)
-			      ((uintptr_t)( basespans + CACHE_SIZE - 1 ) & ~( CACHE_SIZE - 1 ));
-	max_span_p = &basespan_p[MAXSPANS - RI.vrect.width];
-
-	span_p = basespan_p;
-
-// clear active edges to just the background edges around the whole screen
-// FIXME: most of this only needs to be set up once
-	edge_head.u = RI.vrect.x << 20;
-	edge_head_u_shift20 = edge_head.u >> 20;
-	edge_head.u_step = 0;
-	edge_head.prev = NULL;
-	edge_head.next = &edge_tail;
-	edge_head.surfs[0] = 0;
-	edge_head.surfs[1] = 1;
-
-	edge_tail.u = ( RI.vrectright << 20 ) + 0xFFFFF; // (r_refdef.vrectright << 20) + 0xFFFFF;
-	edge_tail_u_shift20 = edge_tail.u >> 20;
-	edge_tail.u_step = 0;
-	edge_tail.prev = &edge_head;
-	edge_tail.next = &edge_aftertail;
-	edge_tail.surfs[0] = 1;
-	edge_tail.surfs[1] = 0;
-
-	edge_aftertail.u = -1; // force a move
-	edge_aftertail.u_step = 0;
-	edge_aftertail.next = &edge_sentinel;
-	edge_aftertail.prev = &edge_tail;
-
-// FIXME: do we need this now that we clamp x in r_draw.c?
-	edge_sentinel.u = 2000 << 20; // make sure nothing sorts past this
-	edge_sentinel.prev = &edge_aftertail;
-
-//
-// process all scan lines
-//
-	int bottom = RI.vrectbottom - 1;
-
-	for( iv = 0; iv < bottom; iv++ )
-	{
-		current_iv = iv;
-		fv = (float)iv;
-
-		// mark that the head (background start) span is pre-included
-		surfaces[1].spanstate = 1;
-
-		if( newedges[iv] )
-		{
-			R_InsertNewEdges( newedges[iv], edge_head.next );
-		}
-		( *pdrawfunc )();
-
-		// flush the span list if we can't be sure we have enough spans left for
-		// the next scan
-		if( span_p > max_span_p )
-		{
-			D_DrawSurfaces();
-
-			// clear the surface span pointers
-			for( surf_t *s = &surfaces[1]; s < surface_p; s++ )
-				s->spans = NULL;
-
-			span_p = basespan_p;
-		}
-		if( removeedges[iv] )
-			R_RemoveEdges( removeedges[iv] );
-
-		if( edge_head.next != &edge_tail )
-			R_StepActiveU( edge_head.next );
-	}
-
-// do the last scan (no need to step or sort or remove on the last scan)
-
-	current_iv = iv;
-	fv = (float)iv;
-
-// mark that the head (background start) span is pre-included
-	surfaces[1].spanstate = 1;
-
-	if( newedges[iv] )
-		R_InsertNewEdges( newedges[iv], edge_head.next );
-
-	( *pdrawfunc )();
-
-// draw whatever's left in the span list
-	D_DrawSurfaces();
-}
-
 
 /*
 =========================================================================
@@ -732,26 +126,10 @@ static float D_MipAdjust( const mtexinfo_t *tex )
 	return texels > 0.0f ? 1.0f / sqrtf( texels ) : 1.0f;
 }
 
-/*
-==============
-D_FlatFillSurface
-
-Simple single color fill with no texture mapping
-==============
-*/
-static void D_FlatFillSurface( surf_t *surf, uint color565 )
+static inline pixel_t D_ColorFrom565( uint c )
 {
-	const pixel_t color = PIXEL_RGB(( color565 >> 11 & 31 ) * 255 / 31, ( color565 >> 5 & 63 ) * 255 / 63, ( color565 & 31 ) * 255 / 31 );
-
-	for( espan_t *span = surf->spans; span; span = span->pnext )
-	{
-		pixel_t *pdest = d_viewbuffer + r_screenwidth * span->v;
-		int     u2 = span->u + span->count - 1;
-		for( int u = span->u; u <= u2; u++ )
-			pdest[u] = color;
-	}
+	return PIXEL_RGB(( c >> 11 & 31 ) * 255 / 31, ( c >> 5 & 63 ) * 255 / 63, ( c & 31 ) * 255 / 31 );
 }
-
 
 /*
 ==============
@@ -856,14 +234,7 @@ static void D_BackgroundSurf( surf_t *s )
 			have_skybox = false;
 	}
 
-	if( have_skybox )
-	{
-		R_QueueSpans( s->spans, SPAN_SKY, 0, 0 );
-		return;
-	}
-
-	D_FlatFillSurface( s, (int)sw_clearcolor.value & 0xFFFF );
-	D_DrawZSpans( s->spans );
+	s->cmd = R_QueueSpans( have_skybox ? SPAN_SKY : SPAN_FLAT, 0, 0, D_ColorFrom565((int)sw_clearcolor.value & 0xFFFF ));
 }
 
 // a liquid's texture is used as it is; its height
@@ -915,7 +286,7 @@ static void D_TurbulentSurf( surf_t *s )
 
 	D_CalcGradients( pface );
 
-	R_QueueSpans( s->spans, SPAN_TURB, 255, height );
+	s->cmd = R_QueueSpans( SPAN_TURB, 255, height, 0 );
 
 	if( s->insubmodel )
 	{
@@ -981,7 +352,7 @@ static void D_AlphaSurf( surf_t *s )
 		const int height = D_SetLiquid( pface );
 
 		D_CalcGradients( pface );
-		R_QueueSpans( s->spans, SPAN_TURB_BLEND, alpha, height );
+		s->cmd = R_QueueSpans( SPAN_TURB_BLEND, alpha, height, 0 );
 	}
 	else
 	{
@@ -997,7 +368,7 @@ static void D_AlphaSurf( surf_t *s )
 
 		const int mode = RI.currententity->curstate.rendermode;
 
-		R_QueueSpans( s->spans, mode == kRenderTransAlpha ? SPAN_ALPHA : mode == kRenderTransAdd ? SPAN_ADD : SPAN_BLEND, alpha, 0 );
+		s->cmd = R_QueueSpans( mode == kRenderTransAlpha ? SPAN_ALPHA : mode == kRenderTransAdd ? SPAN_ADD : SPAN_BLEND, alpha, 0, 0 );
 		pcurrentcache->batch = r_spanbatch;
 	}
 
@@ -1074,13 +445,7 @@ static void D_SolidSurf( surf_t *s )
 
 	D_CalcGradients( pface );
 
-	if( sw_texfilt.value == 1.0f )
-	{
-		R_FlushSpans(); // drawn from right now
-		D_DrawSpans16( s->spans );
-		D_DrawZSpans( s->spans );
-	}
-	else R_QueueSpans( s->spans, SPAN_SOLID, 255, 0 );
+	s->cmd = R_QueueSpans( sw_texfilt.value == 1.0f ? SPAN_FILTERED : SPAN_SOLID, 255, 0, 0 );
 	pcurrentcache->batch = r_spanbatch;
 
 	if( s->insubmodel )
@@ -1101,67 +466,43 @@ static void D_SolidSurf( surf_t *s )
 }
 
 /*
-=============
-D_DrawflatSurfaces
-
-To allow developers to see the polygon carving of the world
-=============
-*/
-static void D_DrawflatSurfaces( void )
-{
-	for( surf_t *s = &surfaces[1]; s < surface_p; s++ )
-	{
-		if( !s->spans )
-			continue;
-
-		d_zistepu = s->d_zistepu;
-		d_zistepv = s->d_zistepv;
-		d_ziorigin = s->d_ziorigin;
-
-		// make a stable color for each surface by taking the low
-		// bits of the msurface pointer
-		D_FlatFillSurface( s, (uintptr_t)s->msurf & 0xFFFF );
-		D_DrawZSpans( s->spans );
-	}
-}
-
-/*
 ==============
-D_DrawSurfaces
+D_DrawSurface
 
-Rasterize all the span lists.  Guaranteed zero overdraw.
-May be called more than once a frame if the surf list overflows (higher res)
+A surface some of which is seen: get what it is drawn with ready, and queue it. Its
+spans are queued by r_scan.c, for the number left in cmd (none: it isn't drawn).
+D_StartSurfaces comes before the first of a list, D_EndSurfaces after the last
 ==============
 */
-void D_DrawSurfaces( void )
+void D_StartSurfaces( void )
 {
-//	currententity = NULL;	//&r_worldentity;
 	VectorSubtract( RI.rvp.vieworigin, vec3_origin, tr.modelorg );
 	TransformVector( tr.modelorg, transformed_modelorg );
 	VectorCopy( transformed_modelorg, world_transformed_modelorg );
+}
 
-	if( !sw_drawflat.value )
+void D_DrawSurface( surf_t *s )
+{
+	if( sw_drawflat.value )
 	{
-		for( surf_t *s = &surfaces[1]; s < surface_p; s++ )
-		{
-			if( !s->spans )
-				continue;
-
-			if( alphaspans )
-				D_AlphaSurf( s );
-			else if( s->flags & SURF_DRAWSKY )
-				D_BackgroundSurf( s );
-			else if( s->flags & SURF_DRAWTURB )
-				D_TurbulentSurf( s );
-			else
-				D_SolidSurf( s );
-		}
+		// to see how the world is cut up: a colour for each surface, always the same
+		d_zistepu = s->d_zistepu;
+		d_zistepv = s->d_zistepv;
+		d_ziorigin = s->d_ziorigin;
+		s->cmd = R_QueueSpans( SPAN_FLAT, 0, 0, D_ColorFrom565((uintptr_t)s->msurf & 0xFFFF ));
 	}
+	else if( alphaspans )
+		D_AlphaSurf( s );
+	else if( s->flags & SURF_DRAWSKY )
+		D_BackgroundSurf( s );
+	else if( s->flags & SURF_DRAWTURB )
+		D_TurbulentSurf( s );
 	else
-		D_DrawflatSurfaces();
+		D_SolidSurf( s );
+}
 
-	// RI.currententity = NULL;	//&r_worldentity;
+void D_EndSurfaces( void )
+{
 	VectorSubtract( RI.rvp.vieworigin, vec3_origin, tr.modelorg );
 	R_TransformFrustum();
 }
-

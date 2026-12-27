@@ -16,7 +16,7 @@ GNU General Public License for more details.
 For test images: a dip on the Pi can't be seen from here. With RHL_SLOW_LOG=1 the
 engine keeps an account of each frame's work by what it was spent on, and writes
 those that took longer than the screen gives them (a list, and a summary for each
-map) to slow-frames.txt in the game's folder, at most every 20 seconds.
+map) to slow-frames.txt in the game's folder, at most once a minute.
 
 RHL_FRAME_CSV=file: every frame, for tests on a PC.
 */
@@ -31,7 +31,7 @@ RHL_FRAME_CSV=file: every frame, for tests on a PC.
 #define SLOW_MS     16.7
 #define MAX_LINES   500
 #define MAX_MAPS    32
-#define WRITE_EVERY 20.0
+#define WRITE_EVERY 60.0
 
 static const char *const names[RP_COUNT] =
 {

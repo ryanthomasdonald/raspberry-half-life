@@ -40,8 +40,7 @@ reuse one waits first (R_FinishSpans; GL_DeleteTexture and others flush it all).
 #include "r_local.h"
 
 #define MAX_THREADS  4
-#define STRIP_SHIFT  4 // 16 lines
-#define MAX_STRIPS   (( MAXHEIGHT >> STRIP_SHIFT ) + 1 )
+#define MAX_WORLD    16 // bands
 
 CVAR_DEFINE_AUTO( sw_threads, "0", FCVAR_GLCONFIG, "how many threads draw the world (0: one per core, up to 4)" );
 
@@ -56,6 +55,7 @@ typedef struct
 	const int *turb;  // liquids: where in the wave
 	span_style_t style;
 	byte  alpha;
+	pixel_t color;
 } spancmd_t;
 
 typedef struct
@@ -72,13 +72,6 @@ typedef struct
 	triangle_style_t style;
 } tricmd_t;
 
-// one thing in one strip: a span of a surface, or (count -1) a triangle's share
-typedef struct
-{
-	int   cmd;
-	short u, v, count, strip;
-} spanitem_t;
-
 typedef struct
 {
 	surfjob_t  *jobs;
@@ -89,6 +82,12 @@ typedef struct
 	int        numtris, maxtris;
 	spanitem_t *queue, *sorted;
 	int        numqueued, maxqueued;
+
+	// the world's spans, drawn first, are where r_scan.c left them
+	const scanspans_t *world[MAX_WORLD];
+	int        numworld, worldstrips; // bands, and the strips in each
+	int        *worldcmds;            // surface -> cmd, or -1
+	int        maxworldcmds;
 
 	// each strip's part of the sorted ones
 	int        first[MAX_STRIPS + 1];
@@ -106,6 +105,16 @@ static spanqueue_t queues[2];
 static spanqueue_t *sq = &queues[0]; // being filled
 static spanqueue_t *running;         // the other one, if the helpers are at it
 
+// the world that is being queued (R_StartWorld)
+static struct
+{
+	const scanspans_t *bands[MAX_WORLD];
+	int      numbands, stripseach, numsurfs;
+	qboolean open;
+} world;
+
+static void R_AttachWorld( spanqueue_t *q );
+
 static struct
 {
 	pthread_mutex_t lock;
@@ -114,14 +123,15 @@ static struct
 	int             helpers;  // running
 	int             wanted;   // of them, for this job
 	unsigned int    job;
-	spanqueue_t     *work;
+	void            (*work)( void *arg );
+	void            *arg;
 	int             pending;
 	qboolean        quit;
 } pool = { .lock = PTHREAD_MUTEX_INITIALIZER, .go = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER };
 
 /*
 ==============
-R_DrawTexturedSpan
+R_SpanStyle
 
 One line of one surface: its texture, and its depth. The perspective is right every
 8 pixels, and straight between them
@@ -131,7 +141,7 @@ static inline __attribute__(( always_inline )) void R_SpanPixel( pixel_t *pdest,
 {
 	const short z = izi >> 16;
 
-	if( style == SPAN_SOLID || style == SPAN_TURB ) // in front of everything: the edge list saw to it
+	if( style == SPAN_SOLID || style == SPAN_FILTERED || style == SPAN_TURB ) // in front of everything: r_scan.c saw to it
 		*pdest = texel;
 	else if( *pz <= z && texel != TRANSPARENT_COLOR )
 	{
@@ -145,6 +155,8 @@ static inline __attribute__(( always_inline )) void R_SpanPixel( pixel_t *pdest,
 		else *pdest = BLEND_ALPHA( alpha, texel, *pdest );
 	}
 }
+
+static const int filter[2][2][2] = { { { 16384, 0 }, { 49152, 32768 } }, { { 32768, 49152 }, { 0, 16384 } } };
 
 static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t *c, const spanitem_t *span, const span_style_t style )
 {
@@ -169,7 +181,7 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 	const int izistep = (int)( c->zistepu * 0x8000 * 0x10000 );
 	uint      izi = (int)( zi * 0x8000 * 0x10000 );
 
-	if( style == SPAN_SOLID || style == SPAN_TURB )
+	if( style == SPAN_SOLID || style == SPAN_FILTERED || style == SPAN_TURB )
 	{
 		for( int i = 0; i < count; i++ )
 			pz[i] = (int)( izi + (uint)i * izistep ) >> 16;
@@ -222,10 +234,12 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 			tstep = ( tnext - t ) / ( n - 1 );
 		}
 
-#define SPAN_TEXEL() ( turb ? \
+		// (sw_texfilt: which of the texels around it, by a pattern on the screen)
+#define SPAN_FILTER( x, i, c ) Q_max((( x + filter[( span->u + span->count - count + i ) & 1][span->v & 1][c] ) >> 16 ) - 1, 0 )
+#define SPAN_TEXEL( i ) ( style == SPAN_FILTERED ? texture[SPAN_FILTER( s, i, 0 ) + SPAN_FILTER( t, i, 1 ) * width] : turb ? \
 	texture[((( s + wave[( t >> 16 ) & ( CYCLE - 1 )] ) >> 16 ) & smask ) + ((( t + wave[( s >> 16 ) & ( CYCLE - 1 )] ) >> 16 ) & tmask ) * width] \
 	: texture[( s >> 16 ) + ( t >> 16 ) * width] )
-#define SPAN_PIXEL( i ) R_SpanPixel( &pdest[i], &pz[i], izi, SPAN_TEXEL(), style, alpha ); s += sstep; t += tstep; izi += izistep
+#define SPAN_PIXEL( i ) R_SpanPixel( &pdest[i], &pz[i], izi, SPAN_TEXEL( i ), style, alpha ); s += sstep; t += tstep; izi += izistep
 
 		if( n == 8 && count > 8 )
 		{
@@ -241,6 +255,7 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 		}
 #undef SPAN_PIXEL
 #undef SPAN_TEXEL
+#undef SPAN_FILTER
 		if( turb )
 		{
 			s = snext;
@@ -252,11 +267,27 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 	}
 }
 
-static void R_DrawTexturedSpan( const spancmd_t *c, const spanitem_t *span )
+static void R_DrawFlatSpan( const spancmd_t *c, const spanitem_t *span )
+{
+	pixel_t   *pdest = d_viewbuffer + r_screenwidth * span->v + span->u;
+	short     *pz = d_pzbuffer + d_zwidth * span->v + span->u;
+	const int izistep = (int)( c->zistepu * 0x8000 * 0x10000 );
+	uint      izi = (int)(( c->ziorigin + (float)span->v * c->zistepv + (float)span->u * c->zistepu ) * 0x8000 * 0x10000 );
+
+	for( int i = 0; i < span->count; i++, izi += izistep )
+	{
+		pdest[i] = c->color;
+		pz[i] = (int)izi >> 16;
+	}
+}
+
+static void R_DrawSurfaceSpan( const spancmd_t *c, const spanitem_t *span )
 {
 	switch( c->style )
 	{
 	case SPAN_SOLID: R_SpanStyle( c, span, SPAN_SOLID ); break;
+	case SPAN_FILTERED: R_SpanStyle( c, span, SPAN_FILTERED ); break;
+	case SPAN_FLAT: R_DrawFlatSpan( c, span ); break;
 	case SPAN_ALPHA: R_SpanStyle( c, span, SPAN_ALPHA ); break;
 	case SPAN_BLEND: R_SpanStyle( c, span, SPAN_BLEND ); break;
 	case SPAN_ADD: R_SpanStyle( c, span, SPAN_ADD ); break;
@@ -475,8 +506,9 @@ static void R_DrawSkySpan( const spanqueue_t *q, const spanitem_t *span )
 }
 
 // a queue's work, until there is no more
-static void R_DrawStrips( spanqueue_t *q )
+static void R_DrawStrips( void *arg )
 {
+	spanqueue_t *q = arg;
 	const int numstrips = ( vid.height + ( 1 << STRIP_SHIFT ) - 1 ) >> STRIP_SHIFT;
 	int job, strip;
 
@@ -490,15 +522,34 @@ static void R_DrawStrips( spanqueue_t *q )
 
 	while(( strip = atomic_fetch_add( &q->next, 1 )) < numstrips )
 	{
-		const spanitem_t *end = &q->sorted[q->first[strip + 1]];
+		const spanitem_t *end;
+		const int n = q->numworld ? ( strip - ( q->world[0]->first >> STRIP_SHIFT )) / q->worldstrips : 0;
 
+		if( n >= 0 && n < q->numworld )
+		{
+			const scanspans_t *w = q->world[n];
+
+			end = &w->items[w->strips[strip + 1]];
+			for( const spanitem_t *r = &w->items[w->strips[strip]]; r < end; r++ )
+			{
+				const int cmd = q->worldcmds[r->cmd];
+
+				if( cmd < 0 )
+					continue;
+				if( q->cmds[cmd].style == SPAN_SKY )
+					R_DrawSkySpan( q, r );
+				else R_DrawSurfaceSpan( &q->cmds[cmd], r );
+			}
+		}
+
+		end = &q->sorted[q->first[strip + 1]];
 		for( const spanitem_t *r = &q->sorted[q->first[strip]]; r < end; r++ )
 		{
 			if( r->count < 0 )
 				R_DrawTriangleLines( &q->tris[r->cmd], strip << STRIP_SHIFT, ( strip + 1 ) << STRIP_SHIFT );
 			else if( q->cmds[r->cmd].style == SPAN_SKY )
 				R_DrawSkySpan( q, r );
-			else R_DrawTexturedSpan( &q->cmds[r->cmd], r );
+			else R_DrawSurfaceSpan( &q->cmds[r->cmd], r );
 		}
 	}
 }
@@ -519,10 +570,11 @@ static void *R_SpanThread( void *arg )
 		if( pool.quit )
 			break;
 		seen = pool.job;
-		spanqueue_t *q = pool.work;
+		void (*work)( void *arg ) = pool.work;
+		void *workarg = pool.arg;
 		pthread_mutex_unlock( &pool.lock );
 
-		R_DrawStrips( q );
+		work( workarg );
 
 		pthread_mutex_lock( &pool.lock );
 		if( --pool.pending == 0 )
@@ -567,6 +619,7 @@ void R_ShutdownSpans( void )
 		free( queues[i].tris );
 		free( queues[i].sorted );
 		free( queues[i].queue );
+		free( queues[i].worldcmds );
 	}
 	memset( queues, 0, sizeof( queues ));
 	running = NULL;
@@ -577,8 +630,37 @@ EXPORT double r_drawing_seconds; // the main thread's in here, for the engine's 
 
 static void R_EmptyQueue( spanqueue_t *q )
 {
-	q->numqueued = q->numcmds = q->numtris = q->numjobs = 0;
+	q->numqueued = q->numcmds = q->numtris = q->numjobs = q->numworld = 0;
 	memset( q->count, 0, sizeof( q->count ));
+}
+
+// everybody to work (but this thread)
+static void R_WakeHelpers( void (*work)( void *arg ), void *arg )
+{
+	const int helpers = R_SpanHelpers();
+
+	pthread_mutex_lock( &pool.lock );
+	while( pool.helpers < helpers )
+	{
+		if( pthread_create( &pool.threads[pool.helpers], NULL, R_SpanThread, (void *)(intptr_t)pool.helpers ))
+			break;
+		pool.helpers++;
+	}
+	pool.wanted = pool.pending = Q_min( helpers, pool.helpers );
+	pool.work = work;
+	pool.arg = arg;
+	pool.job++;
+	if( pool.wanted )
+		pthread_cond_broadcast( &pool.go );
+	pthread_mutex_unlock( &pool.lock );
+}
+
+static void R_WaitHelpers( void )
+{
+	pthread_mutex_lock( &pool.lock );
+	while( pool.pending > 0 )
+		pthread_cond_wait( &pool.done, &pool.lock );
+	pthread_mutex_unlock( &pool.lock );
 }
 
 // the helpers start on the queue being filled, and the other one is filled from now on
@@ -607,25 +689,13 @@ static void R_StartSpans( void )
 	atomic_store( &q->jobsdone, 0 );
 	q->batch = r_spanbatch++;
 
-	const int helpers = R_SpanHelpers();
-
-	pthread_mutex_lock( &pool.lock );
-	while( pool.helpers < helpers )
-	{
-		if( pthread_create( &pool.threads[pool.helpers], NULL, R_SpanThread, (void *)(intptr_t)pool.helpers ))
-			break;
-		pool.helpers++;
-	}
-	pool.wanted = pool.pending = Q_min( helpers, pool.helpers );
-	pool.work = q;
-	pool.job++;
-	if( pool.wanted )
-		pthread_cond_broadcast( &pool.go );
-	pthread_mutex_unlock( &pool.lock );
+	R_WakeHelpers( R_DrawStrips, q );
 
 	running = q;
 	sq = &queues[q == &queues[0]];
 	R_EmptyQueue( sq );
+	if( world.open )
+		R_AttachWorld( sq );
 }
 
 // help with it until it is done
@@ -635,14 +705,19 @@ static void R_EndSpans( void )
 		return;
 
 	R_DrawStrips( running );
-
-	pthread_mutex_lock( &pool.lock );
-	while( pool.pending > 0 )
-		pthread_cond_wait( &pool.done, &pool.lock );
-	pthread_mutex_unlock( &pool.lock );
+	R_WaitHelpers();
 
 	R_EmptyQueue( running );
 	running = NULL;
+}
+
+// something else, by everybody at once: they share it out among themselves
+void R_RunJob( void (*job)( void *arg ), void *arg )
+{
+	R_EndSpans();
+	R_WakeHelpers( job, arg );
+	job( arg );
+	R_WaitHelpers();
 }
 
 /*
@@ -654,7 +729,7 @@ What is queued so far can be started on, if there is anyone to
 */
 void R_KickSpans( void )
 {
-	if( R_SpanHelpers() == 0 || ( !sq->numqueued && !sq->numjobs ))
+	if( R_SpanHelpers() == 0 || ( !sq->numqueued && !sq->numjobs && !sq->numworld ))
 		return;
 
 	const double started = gEngfuncs.pfnTime();
@@ -673,13 +748,13 @@ Draw everything queued
 */
 void R_FlushSpans( void )
 {
-	if( !running && !sq->numqueued && !sq->numjobs )
+	if( !running && !sq->numqueued && !sq->numjobs && !sq->numworld )
 		return;
 
 	const double started = gEngfuncs.pfnTime();
 
 	R_EndSpans();
-	if( sq->numqueued || sq->numjobs )
+	if( sq->numqueued || sq->numjobs || sq->numworld )
 	{
 		R_StartSpans();
 		R_EndSpans();
@@ -704,6 +779,7 @@ void R_FinishSpans( unsigned int batch )
 // forget what is queued: an error got in the way of drawing it
 void R_DiscardSpans( void )
 {
+	world.open = false;
 	R_EndSpans();
 	if( sq->numjobs ) // surfaces marked as lit, but they aren't
 		D_FlushCaches();
@@ -727,7 +803,7 @@ surfjob_t *R_QueueSurface( void )
 	return &sq->jobs[sq->numjobs++];
 }
 
-static inline void R_QueueItem( int cmd, int u, int v, int count, int strip )
+void R_QueueItem( int cmd, int u, int v, int count, int strip )
 {
 	if( sq->numqueued == sq->maxqueued )
 	{
@@ -741,8 +817,9 @@ static inline void R_QueueItem( int cmd, int u, int v, int count, int strip )
 	sq->count[strip]++;
 }
 
-// a surface, with the texture (cacheblock) and the gradients now set up
-void R_QueueSpans( const espan_t *spans, span_style_t style, int alpha, int height )
+// what a surface's spans are drawn with: the texture (cacheblock) and the gradients
+// now set up. Its number is for R_QueueItem, or for R_QueueWorld's surfaces
+int R_QueueSpans( span_style_t style, int alpha, int height, pixel_t color )
 {
 	if( sq->numcmds == sq->maxcmds )
 		sq->cmds = R_Grow( sq->cmds, &sq->maxcmds, 2048, sizeof( *sq->cmds ));
@@ -751,6 +828,7 @@ void R_QueueSpans( const espan_t *spans, span_style_t style, int alpha, int heig
 	spancmd_t *c = &sq->cmds[n];
 
 	c->style = style;
+	c->color = color;
 	if( style != SPAN_SKY )
 	{
 		c->alpha = alpha;
@@ -772,13 +850,53 @@ void R_QueueSpans( const espan_t *spans, span_style_t style, int alpha, int heig
 		c->smax = bbextents;
 		c->tmax = bbextentt;
 	}
-
-	for( const espan_t *span = spans; span; span = span->pnext )
-	{
-		if( span->count > 0 )
-			R_QueueItem( n, span->u, span->v, span->count, span->v >> STRIP_SHIFT );
-	}
+	return n;
 }
+
+/*
+==============
+R_StartWorld
+
+The world, scanned: its spans are drawn from where they are, by the number of their
+surface. What each surface is drawn with comes after (R_SetWorldSurface), and that may
+need the queue drawn first, when it changes something others were queued with (a
+conveyor belt, a surface that two entities share). Then those that are known by then
+are drawn, and the next queue goes on with the rest
+==============
+*/
+static void R_AttachWorld( spanqueue_t *q )
+{
+	while( q->maxworldcmds < world.numsurfs )
+		q->worldcmds = R_Grow( q->worldcmds, &q->maxworldcmds, 2048, sizeof( *q->worldcmds ));
+	for( int i = 0; i < world.numsurfs; i++ )
+		q->worldcmds[i] = -1;
+
+	q->numworld = world.numbands;
+	q->worldstrips = world.stripseach;
+	memcpy( q->world, world.bands, sizeof( q->world ));
+}
+
+void R_StartWorld( scanspans_t *const *out, int numbands, int stripseach, int numsurfs )
+{
+	world.numbands = Q_min( numbands, MAX_WORLD );
+	world.stripseach = stripseach;
+	world.numsurfs = numsurfs;
+	for( int i = 0; i < world.numbands; i++ )
+		world.bands[i] = out[i];
+	world.open = true;
+	R_AttachWorld( sq );
+}
+
+void R_SetWorldSurface( int num, int cmd )
+{
+	sq->worldcmds[num] = cmd;
+}
+
+void R_EndWorld( void )
+{
+	world.open = false;
+}
+
 
 /*
 ==============

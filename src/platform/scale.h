@@ -133,6 +133,11 @@ int rs_bands_from_env(void);
 /* CPU time (seconds) the helper threads have used so far, for the stats. */
 double rs_helper_cpu(void);
 
+/* A plain copy of a w x h picture, in bands (into uncached memory it takes a
+ * while). */
+void rs_copy32(const rs_scaler *s, uint32_t *dst, size_t dst_pitch_bytes,
+               const uint32_t *src, int w, int h);
+
 /* Same for a true-colour source (XRGB8888 pixels, src_w * src_h). */
 void rs_blit32(const rs_scaler *s, uint32_t *dst, size_t dst_pitch_bytes,
                const uint32_t *src);

@@ -45,6 +45,7 @@ on a PC, nothing is ever remounted; the rest is the same.
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -140,6 +141,36 @@ static bool CG_WriteFile( int from, const char *path )
 	return false;
 }
 
+// (folders that share a number are listed once too often: no harm)
+#define CG_FOLDERS 64
+static atomic_uint cg_changes[CG_FOLDERS], cg_allchanges;
+
+static unsigned int CG_FolderNumber( const char *folder, size_t len )
+{
+	unsigned int hash = 5381;
+
+	while( len > 0 && folder[len - 1] == '/' )
+		len--;
+	for( size_t i = 0; i < len; i++ )
+		hash = hash * 33 + tolower((unsigned char)folder[i] );
+	return hash % CG_FOLDERS;
+}
+
+unsigned int CG_FolderChanges( const char *folder )
+{
+	return 1 + atomic_load( &cg_changes[CG_FolderNumber( folder, strlen( folder ))] ) + atomic_load( &cg_allchanges );
+}
+
+void CG_FoldersChanged( void )
+{
+	atomic_fetch_add( &cg_allchanges, 1 );
+}
+
+static void CG_Changed( const char *path )
+{
+	atomic_fetch_add( &cg_changes[CG_FolderNumber( path, CG_BaseName( path ) - path )], 1 );
+}
+
 static void CG_Do( const cg_op_t *op )
 {
 	if( op->fd >= 0 )
@@ -154,6 +185,10 @@ static void CG_Do( const cg_op_t *op )
 	}
 	else if( remove( op->path ) != 0 && errno != ENOENT )
 		fprintf( stderr, "cardguard: couldn't delete %s: %s\n", op->path, strerror( errno ));
+
+	CG_Changed( op->path );
+	if( op->path2 )
+		CG_Changed( op->path2 );
 }
 
 static void CG_FreeOp( cg_op_t *op )

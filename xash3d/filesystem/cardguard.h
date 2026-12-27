@@ -35,6 +35,11 @@ void CG_Delete( const char *path );
 // has anything to do with it
 void CG_Settle( const char *path );
 
+// How often the files in a folder have changed: nobody else writes to the card, so a
+// list of them is good until this does
+unsigned int CG_FolderChanges( const char *folder );
+void CG_FoldersChanged( void ); // any of them, by other means than the queue
+
 // The running game's own files, save/NAME.HL1..3, are in RAM: under what name?
 bool CG_IsScratchName( const char *path ); // (a pattern, save/*.HL?, too)
 bool CG_Scratch( const char *path, char *out, size_t size );

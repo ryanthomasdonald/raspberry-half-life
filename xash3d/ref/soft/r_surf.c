@@ -167,6 +167,18 @@ Combine and scale multiple lightmaps into the floating
 format in r_blocklights
 =================
 */
+// a conveyor belt is always fully lit. It is drawn many times as long as its light map
+// (upstream had enough of these for three times: the rest was in the light of the
+// surface drawn before, whichever that was)
+static int R_ConveyorLights( const msurface_t *surf )
+{
+	const int sample_size = gEngfuncs.Mod_SampleSizeForFace( surf );
+	const int smax = ( surf->info->lightextents[0] / sample_size ) + 1;
+	const int tmax = ( surf->info->lightextents[1] / sample_size ) + 1;
+
+	return ( tmax + 1 ) * smax + surf->extents[0] / sample_size + 2;
+}
+
 static void R_BuildLightMap( void )
 {
 	const msurface_t   *surf = r_drawsurf.surf;
@@ -178,8 +190,7 @@ static void R_BuildLightMap( void )
 
 	if( FBitSet( surf->flags, SURF_CONVEYOR ))
 	{
-		smax = ( info->lightextents[0] * 3 / sample_size ) + 1;
-		size = smax * tmax;
+		size = R_ConveyorLights( surf );
 		for( int i = 0; i < size; i++ )
 			blocklights[i][0] = blocklights[i][1] = blocklights[i][2] = LIGHT_FULL;
 		return;
@@ -720,7 +731,10 @@ static void R_DrawSurfaceDecals( void )
 		if( x < 0 )
 		{
 			s1 += ( -x ) * ( s2 - s1 ) / w;
+			w += x; // (or it is stretched)
 			x = 0;
+			if( w < 1 )
+				continue;
 		}
 		if( x + w > r_drawsurf.surfwidth )
 		{
@@ -743,7 +757,7 @@ static void R_DrawSurfaceDecals( void )
 		if( t2 > tex->height )
 			t2 = tex->height;
 
-		if( !tex->pixels[0] || s1 >= s2 || t1 >= t2 || !w )
+		if( !tex->pixels[0] || s1 >= s2 || t1 >= t2 || w <= 0 || h <= 0 )
 			continue;
 
 		if( tex->alpha_pixels )
@@ -808,10 +822,10 @@ static qboolean R_LightMapFits( const msurface_t *surf )
 	const mextrasurf_t *info = surf->info;
 	const int sample_size = gEngfuncs.Mod_SampleSizeForFace( surf );
 	const int tmax = ( info->lightextents[1] / sample_size ) + 1;
-	int smax = ( info->lightextents[0] / sample_size ) + 1;
+	const int smax = ( info->lightextents[0] / sample_size ) + 1;
 
 	if( FBitSet( surf->flags, SURF_CONVEYOR ))
-		smax = ( info->lightextents[0] * 3 / sample_size ) + 1;
+		return smax > 0 && tmax > 0 && R_ConveyorLights( surf ) <= ARRAYSIZE( blocklights );
 
 	return smax > 0 && tmax > 0 && smax <= ARRAYSIZE( blocklights ) / tmax;
 }

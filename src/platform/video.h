@@ -38,10 +38,12 @@ typedef struct {
     int modes;                 /* modes the display offers */
     int vsync;
     char monitor[16];          /* its name, from its EDID ("" unknown) */
+    int hardware;              /* the display chip does the scaling */
 } rv_info;
 
 /* Fills in defaults, then applies the environment overrides
  * RHL_ROTATE=0|90|180|270, RHL_FIT=aspect|square, RHL_VSYNC=0|1,
+ * RHL_HW_SCALE=0|1 (the display chip enlarges the picture when it can),
  * RHL_DRM_DEVICE=/dev/dri/cardN. */
 void rv_default_config(rv_config *cfg, int src_w, int src_h);
 
@@ -69,6 +71,8 @@ void rv_set_vsync(int on);
  * right corner of the image on every following present, or nothing with
  * NULL (see rs_set_overlay). Used by the stats panel. */
 void rv_set_overlay(const uint32_t *ov, int w, int h);
+/* `ov` was drawn on since the last time (hardware scaling keeps a copy). */
+void rv_overlay_changed(void);
 
 /* Time spent so far (seconds, cumulative) scaling frames, and waiting for
  * the screen: in rv_wait_ready, and inside rv_present. */

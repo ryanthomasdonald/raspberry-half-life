@@ -368,6 +368,7 @@ static struct {
     /* the panel */
     uint32_t *panel;
     int pw, ph, min_w, dirty, have, nlines;
+    unsigned serial;            /* times the panel was drawn */
     rst_line lines[15];
     rst_line video[RST_MAX_VIDEO];      /* the small lines at the foot */
     int nvideo;
@@ -630,6 +631,11 @@ void rst_frame(void)
         second_done(now);
 }
 
+unsigned rst_panel_serial(void)
+{
+    return F.serial;
+}
+
 const uint32_t *rst_panel(int *w, int *h)
 {
     if (F.level != RST_VERBOSE || !F.panel)
@@ -644,6 +650,7 @@ const uint32_t *rst_panel(int *w, int *h)
             F.min_w = F.pw;
         F.dirty = 0;
         F.have = 1;
+        F.serial++;
     }
     if (!F.have)
         return NULL;

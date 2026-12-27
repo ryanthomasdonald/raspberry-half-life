@@ -808,6 +808,30 @@ void rs_blit32(const rs_scaler *s, uint32_t *dst, size_t pitch, const uint32_t *
     blit(s, &a);
 }
 
+/* (the picture's size in place of the scaler's) */
+typedef struct {
+    blit_args a;
+    int w, h;
+} copy_args;
+
+static void copy_band(const rs_scaler *s, int b, int nb, const blit_args *a)
+{
+    const copy_args *c = (const copy_args *)a;
+    int y0, y1;
+    (void)s;
+    band(c->h, b, nb, &y0, &y1);
+    for (int y = y0; y < y1; y++)
+        memcpy((uint8_t *)a->dst + (size_t)y * a->pitch, a->src32 + (size_t)y * c->w,
+               sizeof(uint32_t) * (size_t)c->w);
+}
+
+void rs_copy32(const rs_scaler *s, uint32_t *dst, size_t pitch, const uint32_t *src,
+               int w, int h)
+{
+    copy_args c = { .a = { .dst = dst, .pitch = pitch, .src32 = src }, .w = w, .h = h };
+    run_bands(s, copy_band, &c.a);
+}
+
 void rs_blit(const rs_scaler *s, uint32_t *dst, size_t pitch,
              const uint8_t *src, const uint32_t pal[256])
 {

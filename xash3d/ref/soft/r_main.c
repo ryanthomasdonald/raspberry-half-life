@@ -57,7 +57,6 @@ int r_viewcluster, r_oldviewcluster;
 
 CVAR_DEFINE_AUTO( sw_clearcolor, "48999", 0, "screen clear color" );
 CVAR_DEFINE_AUTO( sw_drawflat, "0", FCVAR_CHEAT, "" );
-CVAR_DEFINE_AUTO( sw_draworder, "0", FCVAR_CHEAT, "" );
 CVAR_DEFINE_AUTO( sw_maxedges, "32", 0, "" );
 static CVAR_DEFINE_AUTO( sw_maxsurfs, "0", 0, "" );
 CVAR_DEFINE_AUTO( sw_mipscale, "1", FCVAR_GLCONFIG, "nothing" );
@@ -380,6 +379,43 @@ static float R_GetFarClip( void )
 	if( WORLDMODEL && FBitSet( RI.rvp.flags, RF_DRAW_WORLD ))
 		return gp_movevars->zmax * 1.73f;
 	return 2048.0f;
+}
+
+/*
+=============
+R_CullBox
+
+Is all of it out of view? (Upstream's software renderer never asked: whatever was in
+the same part of the world was transformed, lit and clipped away, one triangle after
+another)
+=============
+*/
+qboolean R_CullBox( const vec3_t mins, const vec3_t maxs )
+{
+	// the planes through the edges of the screen, facing inwards
+	for( int i = 0; i < 4; i++ )
+	{
+		const clipplane_t *p = &qfrustum.view_clipplanes[i];
+		float d = -p->dist;
+
+		// the corner that is furthest in
+		for( int j = 0; j < 3; j++ )
+			d += p->normal[j] * ( p->normal[j] > 0.0f ? maxs[j] : mins[j] );
+		if( d < 0.0f )
+			return true;
+	}
+
+	return false;
+}
+
+qboolean R_CullModel( const cl_entity_t *e, const vec3_t absmin, const vec3_t absmax )
+{
+	// (a model shown on its own, in the menu, has another idea of where it is; so has
+	// the weapon in the player's hands)
+	if( e == tr.viewent || !FBitSet( RI.rvp.flags, RF_DRAW_WORLD ))
+		return false;
+
+	return R_CullBox( absmin, absmax );
 }
 
 /*
@@ -953,7 +989,7 @@ void R_DrawBrushModel( cl_entity_t *pent )
 
 
 	insubmodel = false;
-	R_ScanEdges();
+	R_ScanModel();
 	alphaspans = false;
 }
 
@@ -1003,8 +1039,8 @@ static void R_EdgeDrawing( void )
 	// move brushes to separate list to merge with edges?
 	R_DrawBEntitiesOnList();
 
-	// display all edges
-	R_ScanEdges();
+	// what is in front, and with what it is drawn
+	R_ScanWorld();
 	R_KickSpans(); // the helpers draw it, while we go on
 }
 
@@ -1323,7 +1359,6 @@ qboolean GAME_EXPORT R_Init( void )
 
 	gEngfuncs.Cvar_RegisterVariable( &sw_clearcolor );
 	gEngfuncs.Cvar_RegisterVariable( &sw_drawflat );
-	gEngfuncs.Cvar_RegisterVariable( &sw_draworder );
 	gEngfuncs.Cvar_RegisterVariable( &sw_threads );
 	gEngfuncs.Cvar_RegisterVariable( &sw_maxedges );
 	gEngfuncs.Cvar_RegisterVariable( &sw_maxsurfs );
@@ -1392,6 +1427,7 @@ qboolean GAME_EXPORT R_Init( void )
 void GAME_EXPORT R_Shutdown( void )
 {
 	R_ShutdownSpans();
+	R_ShutdownScan();
 	R_ShutdownImages();
 	gEngfuncs.R_Free_Video();
 }

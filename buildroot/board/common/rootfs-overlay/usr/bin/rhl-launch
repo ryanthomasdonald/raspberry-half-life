@@ -28,7 +28,7 @@ source_checked /boot/rhl.env
 
 # Exported so the engine (src/platform) sees them.
 export RHL_ROTATE RHL_FIT RHL_MODE RHL_VSYNC RHL_DRM_DEVICE RHL_BUFFERED \
-	RHL_DISPLAY_WAIT RHL_STATS RHL_SCALE_BANDS RHL_SLOW_LOG \
+	RHL_DISPLAY_WAIT RHL_STATS RHL_SCALE_BANDS RHL_HW_SCALE RHL_SLOW_LOG \
 	RHL_AUDIO RHL_AUDIO_CARD RHL_AUDIO_HW_DB RHL_AUDIO_LATENCY_MS \
 	RHL_AUDIO_DEVICE
 
@@ -187,21 +187,34 @@ elif [ ! -e /etc/rhl-release ] && [ -r /boot/engine/libxash.so ]; then
 	fi
 fi
 # The game loads most sounds the first time they are heard, and some pictures the
-# first time they are seen: reading one off the card takes a frame or two. So read
-# them all ahead, in the background: Linux keeps them in memory (and gives it back
-# if it is needed). The maps too, with memory to spare: level changes are quicker.
-read_ahead() {
-	cd "$GAME_DIR/valve" || return
-	cat sentences.txt halflife.wad 2>/dev/null
+# first time they are seen. Off the card that takes a frame or two: after each save
+# Linux has forgotten where the card's files are (cardguard.c changes how it is
+# mounted), and finds one by reading its whole folder again. So copy those folders to
+# memory, in the background, and when a copy is complete put it in the folder's place
+# (the card itself stays as it is). Then read the maps ahead: level changes are quicker.
+in_memory() {
 	for d in sound sprites models media; do
-		[ -d $d ] && find $d -type f ! -name '._*' -exec cat {} +
+		from="$GAME_DIR/valve/$d"
+		[ -d "$from" ] || continue
+		# room for twice as much as it takes, or not at all
+		need=$(du -sk "$from" | cut -f1)
+		free=$(sed -n 's/^MemAvailable: *\([0-9]*\) kB/\1/p' /proc/meminfo)
+		[ $((need * 2 + 200000)) -lt "${free:-0}" ] || continue
+		rm -rf "/tmp/mem/$d"
+		mkdir -p "/tmp/mem/$d"
+		if cp -r "$from/." "/tmp/mem/$d/" && mount --bind "/tmp/mem/$d" "$from"; then
+			echo "rhl-launch: $d is in memory ($need kB) at $(cut -d' ' -f1 /proc/uptime) s" >> /tmp/rhl-boot.log
+		else
+			rm -rf "/tmp/mem/$d"
+		fi
 	done
-	mem=$(sed -n 's/^MemTotal: *\([0-9]*\) kB/\1/p' /proc/meminfo)
-	[ "${mem:-0}" -gt 1500000 ] && find maps -name '*.bsp' ! -name '._*' -exec cat {} +
+	cat "$GAME_DIR"/valve/*.wad
+	free=$(sed -n 's/^MemAvailable: *\([0-9]*\) kB/\1/p' /proc/meminfo)
+	[ "${free:-0}" -gt 1000000 ] && find "$GAME_DIR/valve/maps" -name '*.bsp' ! -name '._*' -exec cat {} +
 }
-if [ ! -e /tmp/rhl-read-ahead ]; then
-	touch /tmp/rhl-read-ahead
-	( read_ahead > /dev/null 2>&1 ) &
+if [ ! -e /tmp/mem ]; then
+	mkdir /tmp/mem
+	( in_memory > /dev/null 2>> /tmp/rhl-boot.log ) &
 fi
 
 cd $ENGINE || exit 1

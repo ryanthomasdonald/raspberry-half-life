@@ -114,10 +114,20 @@ R_BeamCull
 Cull the beam by bbox
 ==============
 */
-static qboolean R_BeamCull( const vec3_t start, const vec3_t end, qboolean pvsOnly )
+static qboolean R_BeamCull( const vec3_t start, const vec3_t end, float around )
 {
-	// culling is undone in ref_soft
-	return false;
+	vec3_t mins, maxs;
+
+	if( !FBitSet( RI.rvp.flags, RF_DRAW_WORLD ))
+		return false;
+
+	for( int i = 0; i < 3; i++ )
+	{
+		mins[i] = Q_min( start[i], end[i] ) - around;
+		maxs[i] = Q_max( start[i], end[i] ) + around;
+	}
+
+	return R_CullBox( mins, maxs ) || !gEngfuncs.Mod_BoxVisible( mins, maxs, Mod_GetCurrentVis( ));
 }
 
 /*
@@ -938,11 +948,15 @@ static void R_BeamDraw( BEAM *pbeam, float frametime )
 			pbeam->segments = VectorLength( pbeam->delta ) * 0.075f + 3.0f; // one per 16 pixels
 	}
 
-	if( pbeam->type == TE_BEAMPOINTS && R_BeamCull( pbeam->source, pbeam->target, 0 ))
+	if( pbeam->type == TE_BEAMPOINTS )
 	{
-		ClearBits( pbeam->flags, FBEAM_ISACTIVE );
-		return;
+		// how far the noise can throw it (rgNoise is 32 at most: see R_DrawSegs)
+		const float noise = pbeam->amplitude * ( FBitSet( pbeam->flags, FBEAM_SINENOISE ) ? 100.0f : 0.64f * VectorLength( pbeam->delta ));
+
+		if( R_BeamCull( pbeam->source, pbeam->target, fabsf( noise ) + pbeam->width + 1.0f ))
+			return;
 	}
+
 
 	// don't draw really short or inactive beams
 	if( !FBitSet( pbeam->flags, FBEAM_ISACTIVE ) || VectorLength( pbeam->delta ) < 0.1f )

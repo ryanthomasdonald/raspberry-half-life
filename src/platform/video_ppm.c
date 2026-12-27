@@ -250,6 +250,10 @@ void rv_shutdown(void)
 
 static rv_timing PT;
 
+void rv_overlay_changed(void)
+{
+}
+
 void rv_set_overlay(const uint32_t *ov, int w, int h)
 {
     if (P.buffered) {

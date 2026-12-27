@@ -9,14 +9,17 @@ they are, and the traps already found. The user-facing overview is in
 **It runs on a Pi 4** (test2, 2026-12-26): 60 FPS some of the time at 800x600,
 with one core drawing (RENDER 10.3 ms, SCALE 3.4 ms at the tram's round door).
 Update 3 draws on all four: 6.4 ms there, 3 to 5 ms in the first labs. Update 4
-is in full colour, as fast. With update 4: 30 FPS in the lab with the headcrab in the
-tube (glass, a glow and lightning, on one core), 30 ms hitches at each new line of
-speech, 42 ms at an autosave: what update 5 is about (to be measured).
+is in full colour, as fast. Update 5: 60 FPS (RENDER 7.0 ms) in the lab with the
+headcrab in the tube, no more hitches at a line of speech. Update 6: autosaves can't
+be noticed. The slow spot left is just after the resonance cascade (`c1a0e`, 150
+pieces of debris, lightning, a full-screen flash): 17 to 20 ms a frame, of which 10
+on the main thread and 3.7 scaling. Update 7 is about those (to be measured).
 
 **The Pi 5 image** (`RHL_BOARD=pi5`) is Raspberry DOOM's, proven on hardware: the
 same kernel commit with bcm2712's configuration and 4K pages, code for the
 Cortex-A76, no GPU firmware on the card (it is in the Pi's EEPROM), sound over
-HDMI or USB. Not yet run on a Pi 5. An update folder names its board
+HDMI or USB. **It runs** (2026-12-27, update 6): the cascade doesn't drop below 60 FPS.
+An update folder names its board
 (`engine/board.txt`): the launcher ignores the other's.
 
 Then: Opposing Force and Blue Shift.
@@ -68,11 +71,25 @@ Then: Opposing Force and Blue Shift.
   Whoever reuses or frees a texture waits first (`R_FinishSpans`,
   `R_FlushSpans`). The HUD and the menu are drawn at once, on the main thread.
   **What jobs read must not change during the view**: hence `r_framedlights`.
+* **What is in front is worked out on every core** too (`ref/soft/r_scan.c`):
+  Quake's edge list, in bands of lines. Where an edge crosses a line can be told
+  without the line before, so the bands don't wait for each other. The spans are
+  drawn from where each band left them. Preparing a surface may need the queue
+  drawn half way (conveyor belts, a surface shared by two entities): `R_StartWorld`.
+* **What is out of view isn't drawn** (`R_CullBox`): upstream's software renderer
+  transformed, lit and clipped away everything in the same part of the world, 70%
+  of the models, sprites and beams.
+* **The display chip enlarges the picture** (`platform/video_drm.c`), when it is a
+  whole number of times larger: both Pis' HVS can, with a "Nearest Neighbor" filter
+  that gives square pixels. The stats panel is a plane of its own then. Anything the
+  driver refuses (it is asked first) goes to the CPU's scaler, as before.
+  `RHL_HW_SCALE=0` turns it off.
 * **Slow frames explain themselves** (`platform/rpi/slow_rpi.c`): with
   `RHL_SLOW_LOG=1`, `valve/slow-frames.txt` on the card says what each frame over
   16.7 ms was spent on, and the averages of each map. On a PC, `RHL_FRAME_CSV`.
-* **The launcher reads the sounds, sprites, models and maps ahead** into Linux's
-  cache: a line of speech is loaded when it is first said, which took a frame.
+* **Sounds, sprites, models and music are played from memory**: the launcher copies
+  them to a RAM disk in the background and mounts it over the card's folders. Reading
+  them ahead into Linux's cache wasn't enough (see the traps).
 * **Texture size follows how far a texture is stretched** (`D_MipAdjust`):
   one surface in six is.
 * **Updates without flashing**: a test image takes the engine's files from an
@@ -80,8 +97,6 @@ Then: Opposing Force and Blue Shift.
 * **The frame starts right after a vertical blank**: `Platform_RunEvents`
   waits for the screen, then reads the input. With vsync on, the engine
   ignores `fps_max`.
-* **Lighting is monochrome**: the renderer averages the lightmap's three
-  colours, so coloured lights look white.
 
 ## Upstream bugs fixed
 
@@ -95,6 +110,13 @@ Then: Opposing Force and Blue Shift.
 * The save code didn't check whether it could open what it had listed.
 * A crash exited with status 0.
 * Stretched textures were drawn from copies that were too small.
+* **Marks on walls** (bullets, the crowbar, a laser's trail, blood) went missing: the
+  test of whether one touches a surface needs the polygons only the OpenGL renderer
+  has, and without them left its answer as it was: whatever was on the stack. One
+  made out of view stayed invisible, as the surface was repainted in the next frame
+  or never. Across a surface's left edge they were stretched.
+* Most of a conveyor belt was lit with the light of whichever surface was drawn
+  before it.
 * At every connection (each level change), a loop counted from zero up to a random
   sequence number, up to 134 million.
 
@@ -112,6 +134,11 @@ Worth offering upstream.
   makes it wait for the other thread's work in the same folder, and `CG_Settle`
   for the whole queue. (The thumbnail asked whether it existed: 100 ms and more.)
   `FS_SavePath` works out the names without looking.
+* **Each remount makes Linux forget the card's folders** (`shrink_dcache_sb`), and
+  going back to read-only what it had read of them. The next file is looked for by
+  reading its whole folder again: 7 to 40 ms for a sound that was in the cache.
+* **Swinging the crowbar along a wall leaves no mark**: Half-Life's own code. The wall
+  is touched sideways, and the hit is noted at the player's eyes.
 * **Flickering lights**: 200 to 300 surfaces to light again in one frame. Brush
   models are cut up by the world's walls: each piece asked for the same surface.
 * **Two test runs must not share a game folder**: the level changes write the
@@ -153,7 +180,6 @@ Worth offering upstream.
 
 ## Next
 
-* Coloured lighting.
 * Sound: about 0.4% of samples clip in busy scenes; the mix has no headroom.
 * Opposing Force and Blue Shift (their game code is on other
   branches of hlsdk-portable). A boot menu, as Raspberry DOOM's.
