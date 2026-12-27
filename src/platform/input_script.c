@@ -17,6 +17,7 @@
 
 static const char *next;
 static int frame;
+static float moved_x, moved_y;
 
 int ri_init(void)
 {
@@ -51,6 +52,8 @@ int ri_poll(ri_event *ev)
             ev->type = RI_MOUSE_MOTION;
             ev->dx = a;
             ev->dy = b;
+            moved_x += a;
+            moved_y += b;
         } else if (!strcmp(what, "wheel")) {
             ev->type = RI_MOUSE_WHEEL;
             ev->value = a;
@@ -59,6 +62,19 @@ int ri_poll(ri_event *ev)
         return 1;
     }
     frame++;
+    return 0;
+}
+
+/* (a script moves in whole frames) */
+void ri_motion(float *dx, float *dy)
+{
+    *dx = moved_x;
+    *dy = moved_y;
+    moved_x = moved_y = 0;
+}
+
+int ri_mouse_hz(void)
+{
     return 0;
 }
 

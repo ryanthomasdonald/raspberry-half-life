@@ -28,7 +28,7 @@ source_checked /boot/rhl.env
 
 # Exported so the engine (src/platform) sees them.
 export RHL_ROTATE RHL_FIT RHL_MODE RHL_VSYNC RHL_DRM_DEVICE RHL_BUFFERED \
-	RHL_DISPLAY_WAIT RHL_STATS RHL_SCALE_BANDS RHL_HW_SCALE RHL_SLOW_LOG \
+	RHL_MOUSE_SMOOTH RHL_DISPLAY_WAIT RHL_STATS RHL_SCALE_BANDS RHL_HW_SCALE RHL_SLOW_LOG \
 	RHL_AUDIO RHL_AUDIO_CARD RHL_AUDIO_HW_DB RHL_AUDIO_LATENCY_MS \
 	RHL_AUDIO_DEVICE
 
@@ -75,6 +75,24 @@ while ! ls /dev/dri/card* >/dev/null 2>&1 && [ $i -lt 100 ]; do
 done
 
 echo "rhl-launch: started at $(cut -d' ' -f1 /proc/uptime) s" >> /tmp/rhl-boot.log
+
+# The Raspberry Pi's kernel asks a mouse for news every 16 ms only (others: as often as
+# the mouse says, 8 ms or less). The screen has a new frame every 16.7: now and then one
+# got two of the mouse's steps, and the view jumped, every 0.4 s. A mouse that is there
+# already has to be let go and taken again for a new rate.
+mouse_rate() {
+	want="${RHL_MOUSE_POLL_MS:-1}"
+	set_to=/sys/module/usbhid/parameters/mousepoll
+	[ -w $set_to ] && [ "$(cat $set_to)" != "$want" ] || return 0
+	echo "$want" > $set_to || return 0
+	for i in /sys/bus/usb/drivers/usbhid/*:*; do
+		cat "$i"/*/input/input*/capabilities/rel 2>/dev/null | grep -qv '^0$' || continue
+		echo "${i##*/}" > /sys/bus/usb/drivers/usbhid/unbind
+		echo "${i##*/}" > /sys/bus/usb/drivers/usbhid/bind
+		echo "rhl-launch: mouse ${i##*/} is asked every $want ms" >> /tmp/rhl-boot.log
+	done
+}
+mouse_rate
 
 # A black, cursor-less console between programs.
 blank() { printf '\033[2J\033[H\033[?25l' > /dev/tty1 2>/dev/null; }

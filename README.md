@@ -64,8 +64,8 @@ modes**, and the picture is scaled to the screen, as large as fits.
 explained in the file. The main ones: `RHL_ARGS` (extra engine arguments),
 `RHL_FIT`, `RHL_BUFFERED` (smoother in busy scenes, for one more frame of
 delay), `RHL_STATS` (`off`, `simple`, `verbose`), `RHL_AUDIO_CARD`
-(`Headphones`, `hdmi`, `usb`, `auto`), `RHL_ROTATE`, `RHL_MODE` and
-`RHL_VSYNC`.
+(`Headphones`, `hdmi`, `usb`, `auto`), `RHL_ROTATE`, `RHL_MODE`,
+`RHL_VSYNC`, `RHL_MOUSE_POLL_MS` and `RHL_MOUSE_SMOOTH`.
 
 ## Building the SD card image
 

@@ -19,6 +19,7 @@ GNU General Public License for more details.
 #include "vid_common.h"
 #include "rpi.h"
 #include "hw/video.h"
+#include "hw/input.h"
 #include "hw/stats.h"
 
 /*
@@ -58,6 +59,7 @@ static struct
 	int      vsync;
 	int      shown; // frames so far
 	int      failed; // writes to the card, as the panel says
+	int      mouse_hz; // so too
 	vidmode_t *modes[ARRAYSIZE( vidmodes )]; // those that fit on this screen
 	int      num_modes;
 } vid_rpi;
@@ -83,6 +85,8 @@ static void VID_StatsLines( void )
 		for( char *c = l[n - 1].value; *c; c++ )
 			*c = Q_toupper( *c );
 	}
+	if( vid_rpi.mouse_hz )
+		LINE( "MOUSE", white, "%d HZ", vid_rpi.mouse_hz );
 	if( vid_rpi.failed )
 		LINE( "CARD", 0xff5040, "%d WRITES FAILED", vid_rpi.failed );
 	LINE( "MONITOR", i->monitor[0] ? white : grey, "%s", i->monitor[0] ? i->monitor : "UNKNOWN" );
@@ -339,9 +343,15 @@ void RPi_BeginFrame( void )
 	RPi_SlowFrameEnd();
 	RPi_TestCommands();
 
-	if( vid_rpi.up && vid_rpi.failed != FS_FailedWrites( ))
+	// (the mouse's rate is measured, and never quite the same)
+	const int hz = ri_mouse_hz();
+	const qboolean other = abs( hz - vid_rpi.mouse_hz ) * 5 > vid_rpi.mouse_hz && host.framecount % 32 == 0;
+
+	if( vid_rpi.up && ( vid_rpi.failed != FS_FailedWrites( ) || other ))
 	{
 		vid_rpi.failed = FS_FailedWrites();
+		if( other )
+			vid_rpi.mouse_hz = hz;
 		VID_StatsLines();
 	}
 

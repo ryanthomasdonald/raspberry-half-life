@@ -301,7 +301,7 @@ def build(bld):
 		# src/platform, through a link in the source tree
 		if bld.env.RPI:
 			hw = 'platform/rpi/hw/%s.c'
-			backends = ['video_drm', 'audio_alsa', 'input_evdev'] if bld.env.RPI == 'drm' else ['video_ppm', 'audio_wav', 'input_script']
+			backends = ['video_drm', 'audio_alsa', 'input_evdev', 'motion'] if bld.env.RPI == 'drm' else ['video_ppm', 'audio_wav', 'input_script']
 			source += bld.path.ant_glob('platform/rpi/*.c')
 			source += [bld.path.find_node(hw % i) for i in ['scale', 'present_queue', 'mixer', 'stats'] + backends]
 			libs += ['DRM']

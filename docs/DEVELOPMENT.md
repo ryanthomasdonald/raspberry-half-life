@@ -101,6 +101,10 @@ Then: Opposing Force and Blue Shift.
   one surface in six is.
 * **Updates without flashing**: a test image takes the engine's files from an
   `engine` folder on the card (`scripts/engine-update.sh` makes one).
+* **Each frame gets an even share of what the mouse moved** (`src/platform/motion.c`),
+  by the time of each report, not what happened to come since the last frame. And the
+  mouse is asked every 1 ms (see the traps). `RHL_MOUSE_SMOOTH=0` and
+  `RHL_MOUSE_POLL_MS=16` bring the old ways back, to compare.
 * **The frame starts right after a vertical blank**: `Platform_RunEvents`
   waits for the screen, then reads the input. With vsync on, the engine
   ignores `fps_max`.
@@ -146,6 +150,14 @@ Worth offering upstream.
   makes it wait for the other thread's work in the same folder, and `CG_Settle`
   for the whole queue. (The thumbnail asked whether it existed: 100 ms and more.)
   `FS_SavePath` works out the names without looking.
+* **The Raspberry Pi's kernel asks mice for news every 16 ms** (`usbhid.mousepoll`,
+  `drivers/hid/usbhid/hid-core.c`; other kernels: as often as the mouse says). With 60
+  frames a second, one got two of the mouse's steps every 0.4 s, and the view jumped when
+  turning steadily. DOOM and Quake have it as well. 8 ms, which most mice say, still gives
+  half a step more five times a second, so the rate alone isn't enough.
+  (To see it without a Pi: the `raspi3b` emulation ignores the rate. QEMU's `virt`
+  machine with `-device qemu-xhci -device usb-mouse,usb_version=1` doesn't; the kernel
+  needs `pci-host-generic` built as a module.)
 * **Each remount makes Linux forget the card's folders** (`shrink_dcache_sb`), and
   going back to read-only what it had read of them. The next file is looked for by
   reading its whole folder again: 7 to 40 ms for a sound that was in the cache.
