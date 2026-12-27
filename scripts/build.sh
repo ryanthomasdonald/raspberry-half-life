@@ -2,9 +2,7 @@
 # Build the Raspberry Half-Life SD card image.
 #
 #   scripts/build.sh                 configure (first run) and build
-#   RHL_BOARD=<board> scripts/build.sh
-#                                    another board's defconfig (only pi4,
-#                                    the default, so far)
+#   RHL_BOARD=pi5 scripts/build.sh   the Pi 5's image (default: pi4)
 #   RHL_RELEASE=1 scripts/build.sh the release image: the board's
 #                                    defconfig plus configs/release.fragment
 #                                    (no login, SSH, network or debug

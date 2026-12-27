@@ -171,7 +171,12 @@ blank
 # (Copied to RAM: the card's drive can then be made writable for saves. Not in a
 # release image.)
 ENGINE=/usr/lib/rhl
-if [ ! -e /etc/rhl-release ] && [ -r /boot/engine/libxash.so ]; then
+# (one built for the Pi 5's processor doesn't run on a Pi 4)
+board=pi4
+grep -q bcm2712 /proc/device-tree/compatible 2>/dev/null && board=pi5
+if [ -r /boot/engine/board.txt ] && [ "$(cat /boot/engine/board.txt)" != $board ]; then
+	echo "rhl-launch: the engine on the card isn't for a $board: ignored" >> /tmp/rhl-boot.log
+elif [ ! -e /etc/rhl-release ] && [ -r /boot/engine/libxash.so ]; then
 	rm -rf /tmp/engine
 	mkdir -p /tmp/engine
 	if cp $ENGINE/* /tmp/engine/ && cp /boot/engine/*.so /tmp/engine/; then

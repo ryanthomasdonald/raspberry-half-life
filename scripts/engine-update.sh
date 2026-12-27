@@ -21,10 +21,11 @@ rm -rf "${OUT}"; mkdir -p "${OUT}"
 cp "${TARGET}"/usr/lib/rhl/* "${OUT}/"
 cp "${TARGET}/usr/bin/rhl-launch" "${OUT}/"
 cut -d' ' -f1 "${TARGET}/etc/rhl-version" > "${OUT}/version.txt"
+echo "${RHL_BOARD:-pi4}" > "${OUT}/board.txt"
 echo "${OUT}: $(cat "${OUT}/version.txt")"
 
 {
-	cat "${ROOT}/buildroot/board/common/bootfs/rhl.env"
+	cat "${TARGET}/../images/rhl.env" # (with the board's own defaults)
 	cat <<'X'
 
 # Test updates: use the launcher in the "engine" folder instead of the image's.
