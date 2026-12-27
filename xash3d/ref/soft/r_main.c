@@ -1163,6 +1163,7 @@ R_BeginFrame
 void GAME_EXPORT R_BeginFrame( qboolean clearScene )
 {
 	R_Set2DMode( true );
+	r_smalltexels = 0;
 
 	// draw buffer stuff
 	// pglDrawBuffer( GL_BACK );

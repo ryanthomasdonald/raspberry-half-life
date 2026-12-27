@@ -466,6 +466,7 @@ static void GL_DeleteTexture( image_t *tex )
 			Mem_Free( tex->pixels[i] );
 	if( tex->alpha_pixels )
 		Mem_Free( tex->alpha_pixels );
+	R_FreeSmallPicture( tex );
 
 	memset( tex, 0, sizeof( *tex ));
 }

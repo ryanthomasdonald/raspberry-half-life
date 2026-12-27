@@ -14,6 +14,7 @@ GNU General Public License for more details.
 */
 
 #include "r_local.h"
+#include "r_vector.h"
 
 /*
 =============
@@ -28,6 +29,185 @@ void R_GetTextureParms( int *w, int *h, int texnum )
 		*w = glt->srcWidth;
 	if( h )
 		*h = glt->srcHeight;
+}
+
+/*
+=============
+R_DrawRow
+
+A row of a picture, or of one colour. The menu is a million pixels of this a frame,
+so what they have in common is decided first, and then four are done at once
+=============
+*/
+#define ROW_PIXELS 128 // at a time
+
+typedef enum
+{
+	ROW_COPY,     // as it is
+	ROW_BLEND,    // by its alpha, and the 2D alpha
+	ROW_ADD,
+	ROW_MODULATE, // darkens what is there
+} row_style_t;
+
+static inline __attribute__(( always_inline )) uint4 R_RowPixels4( uint4 src, uint4 dst, const row_style_t style, qboolean tinted, const uint4 color[3], uint4 alpha )
+{
+	const uint4 a = src >> 24;
+	uint4 p = tinted ? R_Color4( src, color ) : src;
+
+	if( style == ROW_COPY )
+		return p | PIXEL_OPAQUE;
+	if( style == ROW_MODULATE )
+		p = R_Color4( dst, color );
+	else if( style == ROW_ADD ) // (the colour has its own alpha in it already: see _TriColor4f)
+		p = R_Add4( R_Lit4( p, a * 257, a * 257, a * 257 ), dst );
+	else
+	{
+		const uint4 x = a * alpha + 127;
+
+		p = R_Blend4(( x + 1 + ( x >> 8 )) >> 8, p, dst ); // (x / 255)
+	}
+
+	const uint4 none = (uint4)( a == 0 );
+	return ( p & ~none ) | ( dst & none );
+}
+
+static inline __attribute__(( always_inline )) void R_RowStyle( pixel_t *dest, const pixel_t *src, int count, uint opaque, const row_style_t style, qboolean tinted )
+{
+	const uint4 color[3] = { (uint4){ 0 } + PIXEL_R( vid.color ) + 1, (uint4){ 0 } + PIXEL_G( vid.color ) + 1, (uint4){ 0 } + PIXEL_B( vid.color ) + 1 };
+	const uint4 alpha = (uint4){ 0 } + vid.alpha;
+	uint4       s, d = { 0 };
+
+	for( ; count >= 4; count -= 4, src += 4, dest += 4 )
+	{
+		memcpy( &s, src, sizeof( s ));
+		if( style != ROW_COPY )
+			memcpy( &d, dest, sizeof( d ));
+		d = R_RowPixels4( s | opaque, d, style, tinted, color, alpha );
+		memcpy( dest, &d, sizeof( d ));
+	}
+
+	if( count > 0 )
+	{
+		s = d = (uint4){ 0 };
+		memcpy( &s, src, count * sizeof( *src ));
+		memcpy( &d, dest, count * sizeof( *dest ));
+		d = R_RowPixels4( s | opaque, d, style, tinted, color, alpha );
+		memcpy( dest, &d, count * sizeof( *dest ));
+	}
+}
+
+// transparent: the picture's own alpha counts
+static void R_DrawRow( pixel_t *dest, const pixel_t *source, int count, uint fstep, qboolean transparent )
+{
+	const uint     opaque = transparent ? 0 : PIXEL_OPAQUE;
+	const qboolean tinted = vid.color != COLOR_WHITE;
+	pixel_t        row[ROW_PIXELS];
+
+	for( uint f = 0; count > 0; )
+	{
+		const int     n = Q_min( count, ROW_PIXELS );
+		const pixel_t *src = row;
+
+		if( fstep == 0x10000 )
+			src = source + ( f >> 16 );
+		else
+		{
+			for( uint u = 0; u < n; u++ )
+				row[u] = source[( f + u * fstep ) >> 16];
+		}
+
+		if( vid.rendermode == kRenderTransAdd )
+			R_RowStyle( dest, src, n, opaque, ROW_ADD, tinted );
+		else if( vid.rendermode == kRenderScreenFadeModulate )
+			R_RowStyle( dest, src, n, opaque, ROW_MODULATE, tinted );
+		else if( transparent || vid.alpha < 255 )
+		{
+			if( tinted )
+				R_RowStyle( dest, src, n, opaque, ROW_BLEND, true );
+			else R_RowStyle( dest, src, n, opaque, ROW_BLEND, false );
+		}
+		else if( tinted )
+			R_RowStyle( dest, src, n, opaque, ROW_COPY, true );
+		else R_RowStyle( dest, src, n, opaque, ROW_COPY, false );
+
+		f += n * fstep;
+		dest += n;
+		count -= n;
+	}
+}
+
+/*
+=============
+R_SmallPicture
+
+The menu's background is 2560 pixels wide, in 77 pieces. To draw it at 960 all of it
+came through the memory, every frame, for one texel in seven. A picture that is drawn
+a good deal smaller than it is, and the same way twice, is made that size once: each
+pixel the average of the texels it stands for, which looks better as well
+=============
+*/
+#define SMALL_TEXELS ( 1 << 20 ) // a frame: the menu opens over some frames, not after a pause
+
+uint r_smalltexels; // this frame
+
+void R_FreeSmallPicture( image_t *pic )
+{
+	if( pic->small.pixels )
+		Mem_Free( pic->small.pixels );
+	memset( &pic->small, 0, sizeof( pic->small ));
+}
+
+static qboolean R_SmallPicture( image_t *pic, int w, int h, int s1, int t1, int s2, int t2 )
+{
+	const int sw = s2 - s1, th = t2 - t1;
+
+	// (up to 16 to one each way, or the sums below don't fit)
+	if( sw < w || th < h || sw * th < w * h * 2 || sw > w * 15 || th > h * 15 )
+		return false;
+
+	if( pic->small.w != w || pic->small.h != h || pic->small.s1 != s1 || pic->small.t1 != t1 || pic->small.s2 != s2 || pic->small.t2 != t2 )
+	{
+		R_FreeSmallPicture( pic );
+		pic->small.w = w;
+		pic->small.h = h;
+		pic->small.s1 = s1;
+		pic->small.t1 = t1;
+		pic->small.s2 = s2;
+		pic->small.t2 = t2;
+		return false;
+	}
+
+	if( pic->small.pixels )
+		return true;
+	if( r_smalltexels >= SMALL_TEXELS )
+		return false;
+	r_smalltexels += sw * th;
+
+	pixel_t *dst = pic->small.pixels = Mem_Malloc( r_temppool, w * h * sizeof( pixel_t ));
+
+	for( int y = 0; y < h; y++ )
+	{
+		const int v0 = t1 + y * th / h, v1 = t1 + ( y + 1 ) * th / h;
+
+		for( int x = 0; x < w; x++ )
+		{
+			const int u0 = s1 + x * sw / w, u1 = s1 + ( x + 1 ) * sw / w, n = ( u1 - u0 ) * ( v1 - v0 );
+			uint rb = 0, g = 0; // (channels apart, with room for the sum)
+
+			for( int v = v0; v < v1; v++ )
+			{
+				const pixel_t *src = pic->pixels[0] + v * pic->width;
+
+				for( int u = u0; u < u1; u++ )
+				{
+					rb += src[u] & 0xFF00FF;
+					g += src[u] >> 8 & 0xFF;
+				}
+			}
+			*dst++ = PIXEL_RGB((( rb >> 16 ) + n / 2 ) / n, ( g + n / 2 ) / n, (( rb & 0xFFFF ) + n / 2 ) / n );
+		}
+	}
+	return true;
 }
 
 /*
@@ -88,44 +268,23 @@ static void R_DrawStretchPicImplementation( int x, int y, int w, int h, int s1, 
 
 	R_KeepPicture();
 
+	if( !transparent && skip == 0 && R_SmallPicture( pic, w, h, s1, t1, s2, t2 ))
+	{
+		buffer = pic->small.pixels;
+		for( int v = 0; v < height; v++ )
+			R_DrawRow( vid.buffer + ( y + v ) * vid.rowbytes + x, buffer + v * w, w, 0x10000, false );
+		return;
+	}
+
+	const uint fstep = (( s2 - s1 ) << 16 ) / w;
+
 	for( int v = 0; v < height; v++ )
 	{
-		pixel_t       *dest = vid.buffer + ( y + v ) * vid.rowbytes + x;
-		const uint    sv = ( skip + v ) * ( t2 - t1 ) / h + t1;
-		const pixel_t *source = buffer + sv * pic->width + s1;
-		const uint    fstep = (( s2 - s1 ) << 16 ) / w;
-		uint          f = 0;
+		const uint sv = ( skip + v ) * ( t2 - t1 ) / h + t1;
 
-		for( uint u = 0; u < w; u++, f += fstep )
-		{
-			pixel_t src = source[f >> 16];
-			uint    alpha = transparent ? PIXEL_A( src ) : 255;
-
-			if( alpha == 0 )
-				continue;
-
-			if( vid.color != COLOR_WHITE )
-				src = BLEND_COLOR( src, vid.color );
-
-			if( vid.rendermode == kRenderTransAdd )
-			{
-				// (the colour has its own alpha in it already: see _TriColor4f)
-				if( alpha < 255 )
-					src = PIXEL_LIT( src, alpha * 257, alpha * 257, alpha * 257 );
-				dest[u] = BLEND_ADD( src, dest[u] );
-			}
-			else if( vid.rendermode == kRenderScreenFadeModulate )
-				dest[u] = BLEND_COLOR( dest[u], vid.color );
-			else
-			{
-				if( vid.alpha < 255 )
-					alpha = ( alpha * vid.alpha + 127 ) / 255;
-				dest[u] = alpha == 255 ? ( src | PIXEL_OPAQUE ) : BLEND_ALPHA( alpha, src, dest[u] );
-			}
-		}
+		R_DrawRow( vid.buffer + ( y + v ) * vid.rowbytes + x, buffer + sv * pic->width + s1, w, fstep, transparent );
 	}
 }
-
 
 void Draw_Fill( int x, int y, int w, int h );
 
@@ -166,8 +325,6 @@ screen fades
 */
 void Draw_Fill( int x, int y, int w, int h )
 {
-	const pixel_t color = PIXEL_RGB( vid.rgba[0], vid.rgba[1], vid.rgba[2] );
-	const uint alpha = vid.rgba[3];
 
 	if( x < 0 )
 	{
@@ -182,36 +339,16 @@ void Draw_Fill( int x, int y, int w, int h )
 	w = Q_min( w, vid.width - x );
 	h = Q_min( h, vid.height - y );
 
-	if( w <= 0 || h <= 0 || ( alpha == 0 && vid.rendermode != kRenderScreenFadeModulate ))
+	if( w <= 0 || h <= 0 || ( vid.alpha == 0 && vid.rendermode != kRenderScreenFadeModulate ))
 		return;
 
 	R_KeepPicture();
 
-	for( int v = 0; v < h; v++ )
-	{
-		pixel_t *dest = vid.buffer + ( y + v ) * vid.rowbytes + x;
+	// (white in our colour is that colour)
+	const pixel_t white = COLOR_WHITE;
 
-		if( vid.rendermode == kRenderScreenFadeModulate )
-		{
-			for( int u = 0; u < w; u++ )
-				dest[u] = BLEND_COLOR( dest[u], color );
-		}
-		else if( vid.rendermode == kRenderTransAdd ) // (alpha is in the colour already: see _TriColor4f)
-		{
-			for( int u = 0; u < w; u++ )
-				dest[u] = BLEND_ADD( color, dest[u] );
-		}
-		else if( alpha < 255 )
-		{
-			for( int u = 0; u < w; u++ )
-				dest[u] = BLEND_ALPHA( alpha, color, dest[u] );
-		}
-		else
-		{
-			for( int u = 0; u < w; u++ )
-				dest[u] = color;
-		}
-	}
+	for( int v = 0; v < h; v++ )
+		R_DrawRow( vid.buffer + ( y + v ) * vid.rowbytes + x, &white, w, 0, false );
 }
 
 /*

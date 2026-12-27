@@ -41,6 +41,7 @@ reuse one waits first (R_FinishSpans; GL_DeleteTexture and others flush it all).
 #include <arm_neon.h>
 #endif
 #include "r_local.h"
+#include "r_vector.h"
 
 #define MAX_THREADS  4
 #define MAX_WORLD    16 // bands
@@ -440,29 +441,6 @@ SSE on a PC). To the bit what R_TriangleStyle does one by one. Lightning in your
 is a million of them a frame
 ==============
 */
-typedef uint32_t uint4 __attribute__(( vector_size( 16 )));
-typedef int32_t  int4 __attribute__(( vector_size( 16 )));
-typedef uint8_t  byte16 __attribute__(( vector_size( 16 )));
-typedef int16_t  short8 __attribute__(( vector_size( 16 )));
-typedef uint64_t long2 __attribute__(( vector_size( 16 )));
-
-static inline __attribute__(( always_inline )) uint4 R_Lit4( uint4 p, uint4 r, uint4 g, uint4 b )
-{
-	return ( p & PIXEL_OPAQUE )
-		| ((( p >> 16 & 0xFF ) * r + 0x8000 ) & 0xFF0000 )
-		| ((( p >> 8 & 0xFF ) * g + 0x8000 ) >> 8 & 0xFF00 )
-		| ((( p & 0xFF ) * b + 0x8000 ) >> 16 );
-}
-
-static inline __attribute__(( always_inline )) uint4 R_Blend4( uint4 alpha, uint4 src, uint4 dst )
-{
-	const uint4 a = alpha + ( alpha >> 7 ), b = 256 - a;
-	const uint4 rb = (( src & 0xFF00FF ) * a + ( dst & 0xFF00FF ) * b + 0x800080 ) >> 8;
-	const uint4 g = (( src >> 8 & 0xFF ) * a + ( dst >> 8 & 0xFF ) * b + 0x80 ) & 0xFF00;
-
-	return PIXEL_OPAQUE | ( rb & 0xFF00FF ) | g;
-}
-
 static inline __attribute__(( always_inline )) void R_TrianglePixels4( pixel_t *pdest, short *pz, uint4 texel, const uint4 light[3], uint4 zi, const tricmd_t *c, const triangle_style_t style )
 {
 	const short8 zero = { 0 };

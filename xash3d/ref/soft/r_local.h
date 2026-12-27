@@ -300,6 +300,12 @@ typedef struct image_s
 	pixel_t        *pixels[4];                              // mip levels
 	pixel_t        *alpha_pixels;                           // mip levels
 
+	struct
+	{
+		int     w, h, s1, t1, s2, t2; // drawn at this size last time, this part of it
+		pixel_t *pixels;              // like that, if it was so twice
+	} small;                                                // see R_SmallPicture
+
 	uint           hashValue;
 	struct image_s *nextHash;
 } image_t;
@@ -1042,6 +1048,8 @@ void R_DrawBrushModel( cl_entity_t *pent );
 void R_InitCaches( void );
 void R_BlitScreen( void );
 void R_KeepPicture( void );
+void R_FreeSmallPicture( image_t *pic );
+extern uint r_smalltexels;
 qboolean R_InitBlit( qboolean gl );
 qboolean R_SetDisplayTransform( ref_screen_rotation_t rotate, int offset_x, int offset_y, float unused1_default_at_1, float unused2_default_at_1 );
 
