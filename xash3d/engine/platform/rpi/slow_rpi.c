@@ -30,7 +30,7 @@ RHL_FRAME_CSV=file: every frame, for tests on a PC.
 
 #define SLOW_MS     16.7
 #define MAX_LINES   500
-#define MAX_MAPS    32
+#define MAX_MAPS    64
 #define WRITE_FIRST 5.0 // seconds into the game: so that the file is never an old one
 #define WRITE_EVERY 60.0
 
@@ -41,10 +41,20 @@ static const char *const names[RP_COUNT] =
 
 typedef struct
 {
-	char   map[32];
+	char   map[48]; // with the resolution, and whether it was the menu
 	uint   frames, slow;
 	double total, worst, spent[RP_COUNT];
 } slowmap_t;
+
+typedef struct
+{
+	char   text[200], map[48];
+	int    cause;  // what took longest
+	double work;
+	uint   more;   // slow frames like it, right after it
+	double worst;  // of those
+	uint   last;   // the last one's frame
+} slowline_t;
 
 static struct
 {
@@ -53,6 +63,7 @@ static struct
 	int      stack[32], depth;
 	double   since;            // the phase on top runs since
 	double   spent[RP_COUNT];  // in this frame
+	int      screens;          // drawn in this frame: more than one while loading
 	int      loads;            // files read in this frame, and the slowest
 	double   slowest;
 	char     slowest_name[64];
@@ -60,7 +71,7 @@ static struct
 
 	slowmap_t maps[MAX_MAPS];
 	int      nummaps;
-	char     lines[MAX_LINES][200];
+	slowline_t lines[MAX_LINES];
 	uint     numlines; // ever
 	qboolean unsaved, saved; // something new; written at all
 	double   began;
@@ -89,6 +100,7 @@ void RPi_Enter( rpi_phase_t phase )
 	if( sl.on != 1 || !pthread_equal( pthread_self(), sl.main ))
 		return;
 	SL_Charge( SL_Now( ));
+	sl.screens += phase == RP_SCALING;
 	if( sl.depth < (int)ARRAYSIZE( sl.stack ))
 		sl.stack[sl.depth] = phase;
 	sl.depth++;
@@ -132,7 +144,7 @@ static void SL_Write( void )
 	{
 		const slowmap_t *m = &sl.maps[i];
 
-		FS_Printf( f, "%-10s %6u frames, %5u too slow, average %5.1f, worst %5.1f:", m->map, m->frames, m->slow, m->total / m->frames * 1e3, m->worst * 1e3 );
+		FS_Printf( f, "%-22s %6u frames, %5u too slow, average %5.1f, worst %5.1f:", m->map, m->frames, m->slow, m->total / m->frames * 1e3, m->worst * 1e3 );
 		for( int p = 0; p < RP_COUNT; p++ )
 		{
 			if( p != RP_WAIT && m->spent[p] / m->frames > 0.00005 )
@@ -140,9 +152,15 @@ static void SL_Write( void )
 		}
 		FS_Printf( f, "\n" );
 	}
-	FS_Printf( f, "\nSlow frames (map, seconds into it, ms):\n" );
+	FS_Printf( f, "\nSlow frames (seconds into the map, ms):\n" );
 	for( uint i = sl.numlines > MAX_LINES ? sl.numlines - MAX_LINES : 0; i < sl.numlines; i++ )
-		FS_Printf( f, "%s\n", sl.lines[i % MAX_LINES] );
+	{
+		const slowline_t *line = &sl.lines[i % MAX_LINES];
+
+		FS_Printf( f, "%s\n", line->text );
+		if( line->more )
+			FS_Printf( f, "%-22s         ... and %u more like it, the slowest %.1f\n", "", line->more, line->worst * 1e3 );
+	}
 	FS_Close( f );
 }
 
@@ -179,15 +197,24 @@ static void SL_FrameDone( double now )
 	if( !playing || !clgame.mapname[0] )
 		return;
 
-	slowmap_t *m = sl.nummaps ? &sl.maps[sl.nummaps - 1] : NULL;
+	// the menu is another matter, and so is each resolution
+	char label[48];
+	slowmap_t *m = NULL;
 
-	if( !m || Q_strcmp( m->map, clgame.mapname ))
+	Q_snprintf( label, sizeof( label ), "%s %dx%d%s", clgame.mapname, refState.width, refState.height, sl.spent[RP_VIEW] > 0.0001 ? "" : " menu" );
+	for( int i = sl.nummaps - 1; i >= 0 && !m; i-- )
+	{
+		if( !Q_strcmp( sl.maps[i].map, label ))
+			m = &sl.maps[i];
+	}
+
+	if( !m )
 	{
 		if( sl.nummaps == MAX_MAPS )
 			memmove( &sl.maps[0], &sl.maps[1], --sl.nummaps * sizeof( sl.maps[0] ));
 		m = &sl.maps[sl.nummaps++];
 		memset( m, 0, sizeof( *m ));
-		Q_strncpy( m->map, clgame.mapname, sizeof( m->map ));
+		Q_strncpy( m->map, label, sizeof( m->map ));
 	}
 	m->frames++;
 	m->total += work;
@@ -200,18 +227,46 @@ static void SL_FrameDone( double now )
 	if( work * 1e3 <= SLOW_MS )
 		return;
 
-	char *line = sl.lines[sl.numlines++ % MAX_LINES];
-	int len = Q_snprintf( line, sizeof( sl.lines[0] ), "%-9s %7.1f %6.1f:", clgame.mapname, cl.time, work * 1e3 );
-
 	m->slow++;
 	sl.unsaved = true;
+
+	int cause = RP_OTHER;
+	for( int p = 0; p < RP_COUNT; p++ )
+	{
+		if( p != RP_WAIT && sl.spent[p] > sl.spent[cause] )
+			cause = p;
+	}
+
+	// a resolution that is too much for the Pi makes hundreds of them
+	slowline_t *l = sl.numlines ? &sl.lines[( sl.numlines - 1 ) % MAX_LINES] : NULL;
+
+	if( l && !sl.loads && l->cause == cause && !Q_strcmp( l->map, label ) && host.framecount - l->last <= 10
+		&& work < l->work * 1.4 && work > l->work * 0.7 )
+	{
+		l->more++;
+		l->worst = Q_max( l->worst, work );
+		l->last = host.framecount;
+		return;
+	}
+
+	l = &sl.lines[sl.numlines++ % MAX_LINES];
+	memset( l, 0, sizeof( *l ));
+	Q_strncpy( l->map, label, sizeof( l->map ));
+	l->cause = cause;
+	l->work = work;
+	l->last = host.framecount;
+
+	int len = Q_snprintf( l->text, sizeof( l->text ), "%-22s %7.1f %6.1f:", label, cl.time, work * 1e3 );
+
 	for( int p = 0; p < RP_COUNT && len > 0; p++ )
 	{
 		if( sl.spent[p] > 0.0005 )
-			len += Q_max( 0, Q_snprintf( line + len, sizeof( sl.lines[0] ) - len, " %s %.1f", names[p], sl.spent[p] * 1e3 ));
+			len += Q_max( 0, Q_snprintf( l->text + len, sizeof( l->text ) - len, " %s %.1f", names[p], sl.spent[p] * 1e3 ));
 	}
+	if( sl.screens > 1 && len > 0 )
+		len += Q_max( 0, Q_snprintf( l->text + len, sizeof( l->text ) - len, " (%d screens)", sl.screens ));
 	if( sl.loads && len > 0 )
-		Q_snprintf( line + len, sizeof( sl.lines[0] ) - len, " (%d: %s %.1f)", sl.loads, sl.slowest_name, sl.slowest * 1e3 );
+		Q_snprintf( l->text + len, sizeof( l->text ) - len, " (%d: %s %.1f)", sl.loads, sl.slowest_name, sl.slowest * 1e3 );
 }
 
 // between two frames: before waiting for the screen, and after
@@ -253,6 +308,7 @@ void RPi_SlowFrameStart( void )
 		return;
 
 	memset( sl.spent, 0, sizeof( sl.spent ));
+	sl.screens = 0;
 	sl.loads = 0;
 	sl.slowest = 0.0;
 	sl.slowest_name[0] = 0;

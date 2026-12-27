@@ -64,7 +64,7 @@ static struct {
     struct plane_props {
         uint32_t fb_id, crtc_id, src_x, src_y, src_w, src_h, crtc_x, crtc_y, crtc_w, crtc_h;
         uint32_t filter;
-        uint64_t nearest;
+        uint64_t nearest, smooth;
     } p, o;
     dumb_buf buf[2], ov[2];
     int back, ovback;
@@ -543,8 +543,18 @@ static void flip(dumb_buf *b);
  * frame, only the game's own 480,000 are written. The stats panel becomes a
  * second plane over it, and is only copied when it changes.
  *
- * Only for whole numbers, unrotated, with vsync and unbuffered: everything
- * else, and any screen or driver that refuses, is drawn by scale.c as ever. */
+ * By any other number (1280x800 on 1920x1200) it is smoothed, with the chip's own
+ * filter (Mitchell-Netravali on the vc4): a little softer than scale.c's, which
+ * took a Pi 4 10.5 ms a frame, on all four cores.
+ *
+ * Only unrotated, with vsync and unbuffered: everything else, and any screen or
+ * driver that refuses, is drawn by scale.c as ever. */
+
+/* the picture is a whole number of times larger each way */
+static int hw_exact(void)
+{
+    return V.sc.img_w % V.sc.src_w == 0 && V.sc.img_h % V.sc.src_h == 0;
+}
 
 
 /* The ids of a plane's properties; 0 if it lacks one we need. */
@@ -580,7 +590,8 @@ static int hw_props(uint32_t plane, struct plane_props *p, uint64_t *type)
                 if (strcmp(r->enums[e].name, "Nearest Neighbor") == 0) {
                     p->filter = r->prop_id;
                     p->nearest = r->enums[e].value;
-                }
+                } else if (strcmp(r->enums[e].name, "Default") == 0)
+                    p->smooth = r->enums[e].value;
         drmModeFreeProperty(r);
     }
     drmModeFreeObjectProperties(props);
@@ -660,7 +671,7 @@ static int hw_commit(uint32_t fb, uint32_t flags)
         return -ENOMEM;
     hw_set_plane(r, H.plane, &H.p, fb, V.sc.src_w, V.sc.src_h, V.sc.off_x, V.sc.off_y,
                  V.sc.img_w, V.sc.img_h);
-    drmModeAtomicAddProperty(r, H.plane, H.p.filter, H.p.nearest);
+    drmModeAtomicAddProperty(r, H.plane, H.p.filter, hw_exact() ? H.p.nearest : H.p.smooth);
     if (H.panel_pending) {
         if (H.panel_shown >= 0)
             hw_set_plane(r, H.ovplane, &H.o, H.ov[H.panel_shown].fb_id, H.pw, H.ph,
@@ -695,8 +706,9 @@ static void hw_setup(void)
     hw_free();
     if (e && *e && atoi(e) == 0)
         return;
-    if (!V.true_colour || V.buffered || !V.vsync || V.sc.filtered ||
-        V.sc.rotation != RS_ROTATE_0 || V.sc.img_w % V.sc.src_w || V.sc.img_h % V.sc.src_h)
+    if (!V.true_colour || V.buffered || !V.vsync || V.sc.rotation != RS_ROTATE_0)
+        return;
+    if (e && atoi(e) == 2 && !hw_exact())
         return;
 
     if (drmSetClientCap(V.fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) < 0 ||
@@ -721,8 +733,8 @@ static void hw_setup(void)
     H.on = 1;
     H.back = 0;
     H.fails = 0;
-    printf("video: %dx%d scaled to %dx%d by the display chip\n", V.sc.src_w, V.sc.src_h,
-           V.sc.img_w, V.sc.img_h);
+    printf("video: %dx%d scaled to %dx%d by the display chip (%s)\n", V.sc.src_w, V.sc.src_h,
+           V.sc.img_w, V.sc.img_h, hw_exact() ? "exact" : "smooth");
 }
 
 /* Back to scale.c, with the whole screen as one picture. */

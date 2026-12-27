@@ -159,7 +159,7 @@ a good deal smaller than it is, and the same way twice, is made that size once: 
 pixel the average of the texels it stands for, which looks better as well
 =============
 */
-#define SMALL_TEXELS ( 1 << 20 ) // a frame: the menu opens over some frames, not after a pause
+#define SMALL_TEXELS ( 1 << 19 ) // a frame: the menu opens over some frames, not after a pause
 
 uint r_smalltexels; // this frame
 
@@ -168,6 +168,27 @@ void R_FreeSmallPicture( image_t *pic )
 	if( pic->small.pixels )
 		Mem_Free( pic->small.pixels );
 	memset( &pic->small, 0, sizeof( pic->small ));
+}
+
+static void R_SumRow( uint64_t *column, const pixel_t *src, int count )
+{
+	const byte16 zero = { 0 };
+
+	for( ; count >= 4; count -= 4, src += 4, column += 4 )
+	{
+		byte16  p;
+		ushort8 lo, hi;
+
+		memcpy( &p, src, sizeof( p ));
+		memcpy( &lo, column, sizeof( lo ));
+		memcpy( &hi, column + 2, sizeof( hi ));
+		lo += (ushort8)__builtin_shuffle( p, zero, (byte16){ 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23 } );
+		hi += (ushort8)__builtin_shuffle( p, zero, (byte16){ 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31 } );
+		memcpy( column, &lo, sizeof( lo ));
+		memcpy( column + 2, &hi, sizeof( hi ));
+	}
+	for( ; count > 0; count--, src++, column++ )
+		*column += ( *src & 0xFF ) | (uint64_t)( *src >> 8 & 0xFF ) << 16 | (uint64_t)( *src >> 16 & 0xFF ) << 32;
 }
 
 static qboolean R_SmallPicture( image_t *pic, int w, int h, int s1, int t1, int s2, int t2 )
@@ -196,30 +217,30 @@ static qboolean R_SmallPicture( image_t *pic, int w, int h, int s1, int t1, int 
 		return false;
 	r_smalltexels += sw * th;
 
-	pixel_t *dst = pic->small.pixels = Mem_Malloc( r_temppool, w * h * sizeof( pixel_t ));
+	pixel_t  *dst = pic->small.pixels = Mem_Malloc( r_temppool, w * h * sizeof( pixel_t ));
+	uint64_t *column = Mem_Malloc( r_temppool, ( sw + 3 ) * sizeof( *column )); // a texel's channels, 16 bits each
 
 	for( int y = 0; y < h; y++ )
 	{
 		const int v0 = t1 + y * th / h, v1 = t1 + ( y + 1 ) * th / h;
 
-		for( int x = 0; x < w; x++ )
+		// first down, all columns at once
+		memset( column, 0, sw * sizeof( *column ));
+		for( int v = v0; v < v1; v++ )
+			R_SumRow( column, pic->pixels[0] + v * pic->width + s1, sw );
+
+		for( int x = 0; x < w; x++ ) // then across
 		{
-			const int u0 = s1 + x * sw / w, u1 = s1 + ( x + 1 ) * sw / w, n = ( u1 - u0 ) * ( v1 - v0 );
-			uint rb = 0, g = 0; // (channels apart, with room for the sum)
+			const int  u0 = x * sw / w, u1 = ( x + 1 ) * sw / w;
+			const uint n = ( u1 - u0 ) * ( v1 - v0 ), each = (( 1 << 24 ) + n - 1 ) / n; // (exact: n is 225 at most)
+			uint64_t   sum = 0x0001000100010001ull * ( n / 2 );
 
-			for( int v = v0; v < v1; v++ )
-			{
-				const pixel_t *src = pic->pixels[0] + v * pic->width;
-
-				for( int u = u0; u < u1; u++ )
-				{
-					rb += src[u] & 0xFF00FF;
-					g += src[u] >> 8 & 0xFF;
-				}
-			}
-			*dst++ = PIXEL_RGB((( rb >> 16 ) + n / 2 ) / n, ( g + n / 2 ) / n, (( rb & 0xFFFF ) + n / 2 ) / n );
+			for( int u = u0; u < u1; u++ )
+				sum += column[u];
+			*dst++ = PIXEL_RGB( (uint64_t)( sum >> 32 & 0xFFFF ) * each >> 24, (uint64_t)( sum >> 16 & 0xFFFF ) * each >> 24, (uint64_t)( sum & 0xFFFF ) * each >> 24 );
 		}
 	}
+	Mem_Free( column );
 	return true;
 }
 

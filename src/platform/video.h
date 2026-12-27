@@ -44,7 +44,8 @@ typedef struct {
 
 /* Fills in defaults, then applies the environment overrides
  * RHL_ROTATE=0|90|180|270, RHL_FIT=aspect|square, RHL_VSYNC=0|1,
- * RHL_HW_SCALE=0|1 (the display chip enlarges the picture when it can),
+ * RHL_HW_SCALE=0|1|2 (the display chip enlarges the picture: never, always, or
+ * only by a whole number),
  * RHL_NO_COPY=0|1 (rv_frame),
  * RHL_DRM_DEVICE=/dev/dri/cardN. */
 void rv_default_config(rv_config *cfg, int src_w, int src_h);

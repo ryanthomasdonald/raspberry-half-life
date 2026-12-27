@@ -19,11 +19,12 @@ of 17.2 ms there (update 10). Update 11: the mouse no longer jumps when turning
 steadily. Update 12 at 960x600: 7.8 to 8.7 ms a frame, the cascade included; every slow
 frame but one autosave is a menu or a level loading.
 
-Update 13 (not yet tried on a Pi) is about everything that was left: walls and sky
-eight pixels at a time, frames drawn straight into the display's memory (the copy was
-1.6 ms of every frame), pictures of the HUD and the menu and screen tints four at a
-time, autosaves with a quarter less to do. The PC can't say what this gives: it has
-neither the Pi's loops nor its memory. `slow-frames.txt` from a Pi does.
+Update 13: walls and sky eight pixels at a time, frames drawn straight into the
+display's memory, pictures of the HUD and the menu and screen tints four at a time,
+autosaves with a quarter less to do. On a Pi 4 at 960x600: scaling 1.7 ms down to 0.3,
+`c1a0e` 7.8 ms a frame down to 6.9, no slow frame in `c1a0c` (worst 15.6). At a size that
+isn't an exact 2x it was 18 ms, 10.5 of them scaling. Update 14: the display chip does
+those too (not yet tried on a Pi): about 8 ms, by that log.
 
 **The Pi 5 image** (`RHL_BOARD=pi5`) is Raspberry DOOM's, proven on hardware: the
 same kernel commit with bcm2712's configuration and 4K pages, code for the
@@ -93,9 +94,9 @@ Then: Opposing Force and Blue Shift.
 * **What is out of view isn't drawn** (`R_CullBox`): upstream's software renderer
   transformed, lit and clipped away everything in the same part of the world, 70%
   of the models, sprites and beams.
-* **The display chip enlarges the picture** (`platform/video_drm.c`), when it is a
-  whole number of times larger: both Pis' HVS can, with a "Nearest Neighbor" filter
-  that gives square pixels. The stats panel is a plane of its own then. Anything the
+* **The display chip enlarges the picture** (`platform/video_drm.c`): by a whole
+  number of times with its "Nearest Neighbor" filter, which gives square pixels, by any other with its smooth one.
+  The stats panel is a plane of its own then. Anything the
   driver refuses (it is asked first) goes to the CPU's scaler, as before.
   `RHL_HW_SCALE=0` turns it off. With it, frames are drawn straight into the memory
   the chip reads (`rv_frame`: cached, from the kernel's dma-buf heap, three buffers in
