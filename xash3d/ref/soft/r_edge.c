@@ -502,6 +502,8 @@ void D_DrawSurface( surf_t *s )
 	}
 	else if( alphaspans )
 		D_AlphaSurf( s );
+	else if( s == &surfaces[1] ) // nothing is there, a hole in the world: better the sky than the last frame
+		D_BackgroundSurf( s );
 	else if( s->flags & SURF_DRAWSKY )
 		D_BackgroundSurf( s );
 	else if( s->flags & SURF_DRAWTURB )

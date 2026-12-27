@@ -1052,14 +1052,28 @@ R_MarkLeaves
 */
 static void R_MarkLeaves( void )
 {
-	if( r_oldviewcluster == r_viewcluster && !r_novis.value && r_viewcluster != -1 )
+	static vec3_t seen_from;
+	static byte   seen[sizeof( RI.visbytes )];
+	const qboolean fresh = r_viewcluster == -1 || r_oldviewcluster == -1 || r_novis.value;
+
+	if( !fresh && r_oldviewcluster == r_viewcluster && VectorCompare( seen_from, RI.rvp.vieworigin ))
 		return;
 
-	tr.visframecount++;
 	r_oldviewcluster = r_viewcluster;
+	VectorCopy( RI.rvp.vieworigin, seen_from );
 
-	gEngfuncs.R_FatPVS( RI.rvp.vieworigin, r_pvs_radius->value, RI.visbytes, false, false );
-	byte *vis = RI.visbytes;
+	// What is visible from around here, not only from this very point: the maps' own
+	// data leaves out walls that are in plain sight from some corners (c4a1b: a hole in
+	// a rock, and gone one unit further). It depends on where we are in the leaf, too:
+	// upstream asked when entering it, and within 0.1 units
+	gEngfuncs.R_FatPVS( RI.rvp.vieworigin, Q_max( r_pvs_radius->value, 8.0f ), RI.visbytes, false, r_novis.value != 0.0f );
+	if( !fresh && !memcmp( seen, RI.visbytes, sizeof( seen )))
+		return;
+
+	memcpy( seen, RI.visbytes, sizeof( seen ));
+	tr.visframecount++;
+
+	const byte *vis = RI.visbytes;
 
 	for( int i = 0; i < WORLDMODEL->numleafs; i++ )
 	{
@@ -1259,7 +1273,7 @@ void GAME_EXPORT R_NewMap( void )
 {
 	model_t *world = WORLDMODEL;
 
-	r_viewcluster = -1;
+	r_viewcluster = r_oldviewcluster = -1;
 
 	tr.draw_list->num_solid_entities = 0;
 	tr.draw_list->num_trans_entities = 0;
