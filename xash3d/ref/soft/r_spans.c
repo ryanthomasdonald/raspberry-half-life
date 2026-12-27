@@ -169,8 +169,22 @@ static void R_SpanDepth( const spancmd_t *c, const spanitem_t *span )
 	const int   izistep = (int)( c->zistepu * 0x8000 * 0x10000 );
 	const uint  izi = (int)( zi * 0x8000 * 0x10000 );
 	const int   count = span->count;
+	int         i = 0;
 
-	for( int i = 0; i < count; i++ )
+	// eight at a time: the upper half of each
+	if( count >= 8 )
+	{
+		const uint4 step4 = (uint4){ 0 } + (uint)izistep * 4, step8 = step4 + step4;
+		uint4       lo = { izi, izi + (uint)izistep, izi + 2 * (uint)izistep, izi + 3 * (uint)izistep }, hi = lo + step4;
+
+		for( ; i <= count - 8; i += 8, lo += step8, hi += step8 )
+		{
+			const short8 depth = __builtin_shuffle((short8)lo, (short8)hi, (short8){ 1, 3, 5, 7, 9, 11, 13, 15 } );
+
+			memcpy( &pz[i], &depth, sizeof( depth ));
+		}
+	}
+	for( ; i < count; i++ )
 		pz[i] = (int)( izi + (uint)i * izistep ) >> 16;
 }
 
