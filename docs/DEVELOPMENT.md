@@ -154,7 +154,8 @@ Worth offering upstream.
   `drivers/hid/usbhid/hid-core.c`; other kernels: as often as the mouse says). With 60
   frames a second, one got two of the mouse's steps every 0.4 s, and the view jumped when
   turning steadily. DOOM and Quake have it as well. 8 ms, which most mice say, still gives
-  half a step more five times a second, so the rate alone isn't enough.
+  half a step more five times a second, so the rate alone isn't enough. Keyboards keep
+  their own rate; they are asked every 1 ms as well: a key gets here sooner.
   (To see it without a Pi: the `raspi3b` emulation ignores the rate. QEMU's `virt`
   machine with `-device qemu-xhci -device usb-mouse,usb_version=1` doesn't; the kernel
   needs `pci-host-generic` built as a module.)
