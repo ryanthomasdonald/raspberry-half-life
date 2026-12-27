@@ -520,6 +520,127 @@ static inline __attribute__(( always_inline )) void R_TrianglePixels4( pixel_t *
 
 /*
 ==============
+R_GlowRow
+
+A line of a triangle that adds its light to what is there, as bright at one end as at
+the other: lightning, sparks, glows. On arriving on Xen that is three and a half
+screens of pixels a frame, so there are eight of them at once. The light has 8 bits
+here, not 16
+
+Up to seven pixels past its end are read, and written as they were
+==============
+*/
+static inline __attribute__(( always_inline )) void R_Texels8( uint4 texel[2], const pixel_t *skin, int width, uint s, uint t, uint sstep, uint tstep )
+{
+#ifdef __ARM_NEON
+	static const uint32x4_t along = { 0, 1, 2, 3 };
+	const uint32x4_t s0 = vmlaq_n_u32( vdupq_n_u32( s ), along, sstep ), s1 = vaddq_u32( s0, vdupq_n_u32( sstep * 4 ));
+	const uint32x4_t t0 = vmlaq_n_u32( vdupq_n_u32( t ), along, tstep ), t1 = vaddq_u32( t0, vdupq_n_u32( tstep * 4 ));
+	const uint16x8_t si = vuzp2q_u16( vreinterpretq_u16_u32( s0 ), vreinterpretq_u16_u32( s1 ));
+	const uint16x8_t ti = vuzp2q_u16( vreinterpretq_u16_u32( t0 ), vreinterpretq_u16_u32( t1 ));
+	const uint16x4_t w = vdup_n_u16( width );
+	const uint64x2_t lo = vreinterpretq_u64_u32( vmlal_u16( vmovl_u16( vget_low_u16( si )), vget_low_u16( ti ), w ));
+	const uint64x2_t hi = vreinterpretq_u64_u32( vmlal_u16( vmovl_u16( vget_high_u16( si )), vget_high_u16( ti ), w ));
+	const uint64_t x[4] = { vgetq_lane_u64( lo, 0 ), vgetq_lane_u64( lo, 1 ), vgetq_lane_u64( hi, 0 ), vgetq_lane_u64( hi, 1 ) };
+
+#define TEXELS2( i ) ( skin[(uint32_t)x[i]] | (uint64_t)skin[x[i] >> 32] << 32 )
+	texel[0] = (uint4)(long2){ TEXELS2( 0 ), TEXELS2( 1 ) };
+	texel[1] = (uint4)(long2){ TEXELS2( 2 ), TEXELS2( 3 ) };
+#undef TEXELS2
+#else
+	for( int j = 0; j < 8; j++, s += sstep, t += tstep )
+		texel[j >> 2][j & 3] = skin[( s >> 16 ) + ( t >> 16 ) * width];
+#endif
+}
+
+// each byte times light + 1, / 256, rounded. The light twice, for two pixels
+static inline __attribute__(( always_inline )) byte16 R_Shine4( uint4 p, uint64_t light )
+{
+#ifdef __ARM_NEON
+	const uint8x16_t b = (uint8x16_t)p;
+	const uint8x8_t  l = vcreate_u8( light );
+	const uint16x8_t lo = vaddw_u8( vmull_u8( vget_low_u8( b ), l ), vget_low_u8( b ));
+	const uint16x8_t hi = vaddw_u8( vmull_u8( vget_high_u8( b ), l ), vget_high_u8( b ));
+
+	return (byte16)vrshrn_high_n_u16( vrshrn_n_u16( lo, 8 ), hi, 8 );
+#else
+	const byte16  zero = { 0 }, l = (byte16)(long2){ light, light }, low = { 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23 };
+	const ushort8 l16 = (ushort8)__builtin_shuffle( l, zero, low );
+	const ushort8 lo = (ushort8)__builtin_shuffle( (byte16)p, zero, low ), hi = (ushort8)__builtin_shuffle( (byte16)p, zero, low + 8 );
+
+	return __builtin_shuffle( (byte16)( lo * l16 + lo + 0x80 ), (byte16)( hi * l16 + hi + 0x80 ),
+		(byte16){ 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31 } );
+#endif
+}
+
+static inline __attribute__(( always_inline )) void R_GlowRow( const tricmd_t *c, pixel_t *pdest, const short *pz, int count, uint s, uint t, uint light, uint zi, const qboolean depth )
+{
+	const uint4  along = { 0, 1, 2, 3 };
+	const uint   sstep = c->sstepx, tstep = c->tstepx, zstep = c->zstepx;
+	uint4        z0 = zi + zstep * along, z1 = z0 + zstep * 4;
+	pixel_t      lit = 0, on = 0;
+
+	// a channel times its light, 0 to 256, is that times the light less one, and once more
+	for( int j = 0; j < 3; j++ )
+	{
+		const uint l = (( light * c->tint[j] >> 8 ) + 0x80 ) >> 8;
+
+		if( l )
+		{
+			lit |= ( l - 1 ) << ( 16 - 8 * j );
+			on |= 0xFFu << ( 16 - 8 * j );
+		}
+	}
+	if( !on )
+		return;
+
+	const uint64_t lights = (uint64_t)lit << 32 | lit;
+
+	for( ; count > 0; count -= 8, pdest += 8, pz += 8, s += sstep * 8, t += tstep * 8, z0 += zstep * 8, z1 += zstep * 8 )
+	{
+		uint4  texel[2];
+		short8 seen = { 0 };
+
+		if( count < 8 ) // (the texture ends where the line does)
+		{
+			pixel_t some[8] = { 0 };
+			uint ss = s, tt = t;
+
+			for( int j = 0; j < count; j++, ss += sstep, tt += tstep )
+				some[j] = c->skin[( ss >> 16 ) + ( tt >> 16 ) * c->width];
+			memcpy( texel, some, sizeof( some ));
+		}
+		else R_Texels8( texel, c->skin, c->width, s, t, sstep, tstep );
+
+		if( depth )
+		{
+			short8 there;
+
+			memcpy( &there, pz, sizeof( there ));
+			seen = (short8)( __builtin_shuffle((short8)z0, (short8)z1, (short8){ 1, 3, 5, 7, 9, 11, 13, 15 } ) >= there );
+		}
+
+		for( int j = 0; j < 2; j++ )
+		{
+			uint4 p = texel[j] & (uint4)(( texel[j] >> 24 ) != 0 ) & on, was;
+
+			if( depth )
+				p &= (uint4)( j ? __builtin_shuffle( seen, (short8){ 4, 4, 5, 5, 6, 6, 7, 7 } ) : __builtin_shuffle( seen, (short8){ 0, 0, 1, 1, 2, 2, 3, 3 } ));
+
+			const byte16 add = R_Shine4( p, lights );
+
+			memcpy( &was, &pdest[j * 4], sizeof( was ));
+
+			const byte16 sum = add + (byte16)was; // full if it went over
+
+			was = (uint4)( sum | (byte16)( sum < add ));
+			memcpy( &pdest[j * 4], &was, sizeof( was ));
+		}
+	}
+}
+
+/*
+==============
 R_DrawTriangleLines
 
 A triangle's lines from first to last (not included)
@@ -615,6 +736,12 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 		short   *pz = d_pzbuffer + v * d_zwidth + left;
 
 		int i = 0;
+
+		if(( style == TRI_ADDITIVE || style == TRI_GLOW ) && inside && !c->lstepx && count >= 4 && left + (( count + 7 ) & ~7 ) <= r_screenwidth )
+		{
+			R_GlowRow( c, pdest, pz, count, s, t, light, zi, style != TRI_GLOW );
+			continue;
+		}
 
 		// (up to three past its end are read, and written as they were. Not over the end of
 		// the line: the next may be another thread's)
