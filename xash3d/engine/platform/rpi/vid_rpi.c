@@ -57,6 +57,7 @@ static struct
 	uint32_t *frame;
 	int      vsync;
 	int      shown; // frames so far
+	int      failed; // writes to the card, as the panel says
 	vidmode_t *modes[ARRAYSIZE( vidmodes )]; // those that fit on this screen
 	int      num_modes;
 } vid_rpi;
@@ -70,10 +71,20 @@ static void VID_StatsLines( void )
 	const uint white = 0xffffff, grey = 0xaaaaaa, yellow = 0xffd23c;
 	int n = 0;
 
+	const char *engine = getenv( "RHL_ENGINE" ); // which build this is: the launcher knows
+
 	rv_get_timing( &t );
 	rv_get_info( i );
 #define LINE( lab, col, ... ) \
 	do { l[n].label = lab; l[n].colour = col; Q_snprintf( l[n].value, sizeof( l[n].value ), __VA_ARGS__ ); n++; } while( 0 )
+	if( engine && *engine )
+	{
+		LINE( "ENGINE", white, "%s", engine );
+		for( char *c = l[n - 1].value; *c; c++ )
+			*c = Q_toupper( *c );
+	}
+	if( vid_rpi.failed )
+		LINE( "CARD", 0xff5040, "%d WRITES FAILED", vid_rpi.failed );
 	LINE( "MONITOR", i->monitor[0] ? white : grey, "%s", i->monitor[0] ? i->monitor : "UNKNOWN" );
 	LINE( "OUTPUT", white, "%s", i->connector );
 	LINE( "MODE", i->preferred ? white : yellow, "%dX%d %d.%02dHZ", i->phys_w, i->phys_h, i->refresh_mhz / 1000, i->refresh_mhz % 1000 / 10 );
@@ -327,6 +338,12 @@ void RPi_BeginFrame( void )
 {
 	RPi_SlowFrameEnd();
 	RPi_TestCommands();
+
+	if( vid_rpi.up && vid_rpi.failed != FS_FailedWrites( ))
+	{
+		vid_rpi.failed = FS_FailedWrites();
+		VID_StatsLines();
+	}
 
 	if( vid_rpi.up )
 		rv_wait_ready();

@@ -45,6 +45,7 @@ void RPi_LoadedFile( const char *name, double seconds );
 void RPi_SlowFrameEnd( void );
 void RPi_SlowFrameStart( void );
 void RPi_SlowShutdown( void );
+int FS_FailedWrites( void ); // (filesystem_engine.c)
 struct fs_api_t;
 void RPi_TimeFiles( struct fs_api_t *api );
 

@@ -31,6 +31,7 @@ RHL_FRAME_CSV=file: every frame, for tests on a PC.
 #define SLOW_MS     16.7
 #define MAX_LINES   500
 #define MAX_MAPS    32
+#define WRITE_FIRST 5.0 // seconds into the game: so that the file is never an old one
 #define WRITE_EVERY 60.0
 
 static const char *const names[RP_COUNT] =
@@ -61,7 +62,7 @@ static struct
 	int      nummaps;
 	char     lines[MAX_LINES][200];
 	uint     numlines; // ever
-	qboolean unsaved;
+	qboolean unsaved, saved; // something new; written at all
 	double   began;
 	double   written;
 	FILE     *csv;
@@ -118,6 +119,7 @@ static void SL_Write( void )
 
 	sl.written = SL_Now();
 	sl.unsaved = false;
+	sl.saved = true;
 	if( !f )
 		return;
 
@@ -193,6 +195,8 @@ static void SL_FrameDone( double now )
 	for( int p = 0; p < RP_COUNT; p++ )
 		m->spent[p] += sl.spent[p];
 
+	if( !sl.saved )
+		sl.unsaved = true;
 	if( work * 1e3 <= SLOW_MS )
 		return;
 
@@ -239,7 +243,7 @@ void RPi_SlowFrameEnd( void )
 		SL_FrameDone( now );
 
 	// (not in the middle of play for each slow frame)
-	if( sl.unsaved && now - sl.written > WRITE_EVERY )
+	if( sl.unsaved && now - sl.written > ( sl.saved ? WRITE_EVERY : WRITE_FIRST ))
 		SL_Write();
 }
 
@@ -259,7 +263,7 @@ void RPi_SlowFrameStart( void )
 void RPi_SlowShutdown( void )
 {
 	sl.ref_drawing = NULL;
-	if( sl.on == 1 && sl.unsaved )
+	if( sl.on == 1 && sl.nummaps )
 		SL_Write();
 	if( sl.csv )
 		fclose( sl.csv );

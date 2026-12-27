@@ -171,12 +171,18 @@ static void CG_Changed( const char *path )
 	atomic_fetch_add( &cg_changes[CG_FolderNumber( path, CG_BaseName( path ) - path )], 1 );
 }
 
+// writes that didn't get onto the card: the stats panel says so (vid_rpi.c)
+__attribute__(( visibility( "default" ))) atomic_int cg_failed;
+
 static void CG_Do( const cg_op_t *op )
 {
 	if( op->fd >= 0 )
 	{
 		if( !CG_WriteFile( op->fd, op->path ))
+		{
+			atomic_fetch_add( &cg_failed, 1 );
 			fprintf( stderr, "cardguard: couldn't write %s (%s): the old file, if any, is kept\n", op->path, strerror( errno ));
+		}
 	}
 	else if( op->path2 )
 	{

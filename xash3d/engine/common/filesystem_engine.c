@@ -49,6 +49,18 @@ fs_globals_t *FI;
 static pfnCreateInterface_t fs_pfnCreateInterface;
 static HINSTANCE fs_hInstance;
 
+#if XASH_RPI
+// how many writes to the card failed (cardguard.c)
+int FS_FailedWrites( void )
+{
+	static const int *failed;
+
+	if( !failed && fs_hInstance )
+		failed = COM_GetProcAddress( fs_hInstance, "cg_failed" );
+	return failed ? *(const volatile int *)failed : 0;
+}
+#endif
+
 search_t *FS_Search( const char *pattern, int caseinsensitive, int search_flags )
 {
 	return g_fsapi.Search( pattern, caseinsensitive, search_flags );

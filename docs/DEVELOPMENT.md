@@ -91,7 +91,8 @@ Then: Opposing Force and Blue Shift.
   `RHL_HW_SCALE=0` turns it off.
 * **Slow frames explain themselves** (`platform/rpi/slow_rpi.c`): with
   `RHL_SLOW_LOG=1`, `valve/slow-frames.txt` on the card says what each frame over
-  16.7 ms was spent on, and the averages of each map. On a PC, `RHL_FRAME_CSV`.
+  16.7 ms was spent on, and the averages of each map. It is written 5 s into the game,
+  then every minute with news, and on quitting. On a PC, `RHL_FRAME_CSV`.
 * **Sounds, sprites, models and music are played from memory**: the launcher copies
   them to a RAM disk in the background and mounts it over the card's folders. Reading
   them ahead into Linux's cache wasn't enough (see the traps).
@@ -149,6 +150,10 @@ Worth offering upstream.
   reading its whole folder again: 7 to 40 ms for a sound that was in the cache.
 * **Swinging the crowbar along a wall leaves no mark**: Half-Life's own code. The wall
   is touched sideways, and the hit is noted at the player's eyes.
+* **ARM multiplies and adds with one rounding, where the compiler likes**: the same
+  sum written twice had two results, a corner was on both sides of a wall, and part of
+  a vent was drawn right across the screen (`c1a1f`). It couldn't happen on a PC.
+  `-ffp-contract=off` for the whole engine: a Pi now computes what a PC does.
 * **`__builtin_convertvector` from 16 to 32 bits** compiles to a move per number on
   ARM (GCC 14): `__builtin_shuffle` with zeros is one instruction. `llvm-mca
   -mcpu=cortex-a72` on the assembly tells what a loop costs on the Pi, without one.
@@ -189,6 +194,8 @@ Worth offering upstream.
 * `scripts/pc-build.sh`, `scripts/pc-run.sh`, `scripts/map-sweep.sh`.
   `RHL_PC_TYPE=sanitize RHL_PC_BUILD=/tmp/asan scripts/pc-build.sh` builds
   with the address and undefined-behaviour sanitizers.
+* `scripts/arm-run.sh` runs the Pi's own code under qemu, drawing to files: 10 s for a
+  save. Its pictures should be the PC's, but for smoke, shells and the like.
 * Use a copy of the game folder: settings and saves are written to it.
 
 ## Next
