@@ -31,9 +31,13 @@ and water eight pixels at a time, and menus and HUD on all cores: the menus are 
 drawing. Where the main thread was says that it waits for its pixels: a strip of the
 screen with its depth is 120 KB, the cache 32. And 2.3 ms of a slow frame of lightning
 went into looking up the light on pieces of debris. Update 16 looks that up every 50 ms
-(`R_KnownLight`), and tries overlapping triangles in tiles: each frame another of three
-ways, timed (`r_tilestats`), as a PC can't say which is best. The end of
-`slow-frames.txt` does.
+(`R_KnownLight`), and tried overlapping triangles in tiles. They make no difference (7.3
+to 7.4 ns a pixel on a Pi 4, in each of three ways): it doesn't wait for the memory. It
+takes 100 cycles for 8 pixels, where llvm-mca says 41, because each round is one chain of
+100 instructions, and an A72 looks 128 ahead: it can't start on the next round. Update 17
+cuts the chain: first the texels, then the light (`R_FetchRow`, `R_ShineRow`), and for
+walls first the places, then the texels (`R_SolidSpanApart`). Old and new take turns, frame
+by frame, and `slow-frames.txt` has what a pixel takes of each.
 
 **The Pi 5 image** (`RHL_BOARD=pi5`) is Raspberry DOOM's, proven on hardware: the
 same kernel commit with bcm2712's configuration and 4K pages, code for the

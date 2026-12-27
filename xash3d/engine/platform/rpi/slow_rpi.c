@@ -83,7 +83,7 @@ static struct
 	double   written;
 	FILE     *csv;
 	double   *ref_drawing; // libref_soft's own account
-	uint64_t *ref_tiles, tiles[6]; // and its try-out of three ways: nanoseconds, pixels
+	uint64_t *ref_tryout, tryout[2][2][2]; // and its try-outs: nanoseconds, pixels; walls, triangles; old, new
 	double   last_drawing;
 } sl;
 
@@ -351,14 +351,13 @@ static void SL_Write( void )
 		if( line->more )
 			FS_Printf( f, "%-22s         ... and %u more like it, the slowest %.1f\n", "", line->more, line->worst * 1e3 );
 	}
-	if( sl.tiles[3] && sl.tiles[4] && sl.tiles[5] )
+	for( int i = 0; i < 2; i++ )
 	{
-		static const char *const ways[3] = { "whole lines", "tiles of 512", "tiles of 256" };
+		const uint64_t *ns = sl.tryout[0][i], *pixels = sl.tryout[1][i];
 
-		FS_Printf( f, "\nOverlapping triangles, nanoseconds a pixel:" );
-		for( int i = 0; i < 3; i++ )
-			FS_Printf( f, "%s %s %.2f (%.1f million)", i ? "," : "", ways[i], (double)sl.tiles[i] / sl.tiles[i + 3], sl.tiles[i + 3] / 1e6 );
-		FS_Printf( f, "\n" );
+		if( pixels[0] && pixels[1] )
+			FS_Printf( f, "%s%s, nanoseconds a pixel: old %.2f, new %.2f (%.0f and %.0f million)\n", i ? "" : "\n", i ? "Triangles" : "Walls",
+				(double)ns[0] / pixels[0], (double)ns[1] / pixels[1], pixels[0] / 1e6, pixels[1] / 1e6 );
 	}
 	PR_Write( f );
 	FS_Close( f );
@@ -375,10 +374,12 @@ static void SL_FrameDone( double now )
 	if( !sl.ref_drawing && ref.hInstance )
 	{
 		sl.ref_drawing = COM_GetProcAddress( ref.hInstance, "r_drawing_seconds" );
-		sl.ref_tiles = COM_GetProcAddress( ref.hInstance, "r_tilestats" );
+		sl.ref_tryout = COM_GetProcAddress( ref.hInstance, "r_tryout" );
+		if( sl.ref_tryout && !sl.csv )
+			sl.ref_tryout[8] = 1; // go on
 	}
-	if( sl.ref_tiles )
-		memcpy( sl.tiles, sl.ref_tiles, sizeof( sl.tiles )); // (gone with the library when the file is written last)
+	if( sl.ref_tryout )
+		memcpy( sl.tryout, sl.ref_tryout, sizeof( sl.tryout )); // (gone with the library when the file is written last)
 	if( sl.ref_drawing )
 	{
 		const double drawing = *sl.ref_drawing - sl.last_drawing;
@@ -536,7 +537,7 @@ void RPi_SlowFrameStart( void )
 void RPi_SlowShutdown( void )
 {
 	sl.ref_drawing = NULL;
-	sl.ref_tiles = NULL;
+	sl.ref_tryout = NULL;
 	PR_Stop();
 	if( sl.on == 1 && sl.nummaps )
 		SL_Write();

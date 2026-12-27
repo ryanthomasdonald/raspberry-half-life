@@ -496,8 +496,8 @@ R_KnownLight
 
 What falls on a thing takes a look at the sky and five down to the floor through all of
 the map: on a Pi 4, 2 ms a frame when a room full of debris flies about. The light of the
-map doesn't change that fast: it is looked up again every 50 ms, or when the thing has
-moved. Dynamic lights are added every frame
+map doesn't change that fast: it is looked up again every 50 ms, or when the thing is
+somewhere else altogether. Dynamic lights are added every frame
 ===============
 */
 #define KNOWN_LIGHTS 512
@@ -522,7 +522,7 @@ static knownlight_t *R_KnownLight( const cl_entity_t *ent, double time, qboolean
 
 	VectorSubtract( ent->origin, l->origin, moved );
 	*known = l->ent == ent && l->model == ent->model && l->effects == ( ent->curstate.effects & EF_INVLIGHT )
-		&& time >= l->time && time - l->time < KNOWN_TIME && DotProduct( moved, moved ) < 16.0f * 16.0f;
+		&& time >= l->time && time - l->time < KNOWN_TIME && DotProduct( moved, moved ) < 64.0f * 64.0f; // (debris flies 40 in that time)
 	if( *known )
 		return l;
 

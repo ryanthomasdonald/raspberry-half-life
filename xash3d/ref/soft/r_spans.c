@@ -285,35 +285,6 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 }
 
 #ifdef __ARM_NEON
-/*
-==============
-R_SolidSpan
-
-R_SpanStyle( SPAN_SOLID ) for the Pi, the same to the bit: it works out where the
-texels are for eight pixels at once. Most of the drawing is this: walls and sky
-==============
-*/
-static void R_SolidSpan( const spancmd_t *c, const spanitem_t *span )
-{
-	// a / d as C does it: a * inverse[d][0] >> inverse[d][1], and one more if a < 0
-	static const int inverse[8][2] = { { 0, 0 }, { 1, 0 }, { 1, -1 }, { 1431655766, -32 }, { 1, -2 },
-		{ 1717986919, -33 }, { 1431655766, -33 }, { 1227133514, -33 } };
-	static const int32x4_t iota = { 0, 1, 2, 3 };
-	pixel_t           *pdest = d_viewbuffer + r_screenwidth * span->v + span->u;
-	const pixel_t     *texture = c->texture;
-	const uint16x4_t  width = vdup_n_u16( c->width );
-	const int32x2_t   adjust = { c->sadjust, c->tadjust }, most = { c->smax, c->tmax }, least = vdup_n_s32( 8 );
-	const float32x2_t step = { c->sdivzstepu, c->tdivzstepu }, step8 = vmul_n_f32( step, 8 );
-	const float       zi8 = c->zistepu * 8, du = (float)span->u, dv = (float)span->v;
-	int               count = span->count;
-
-	float32x2_t stdivz = { c->sdivzorigin + dv * c->sdivzstepv + du * c->sdivzstepu,
-		c->tdivzorigin + dv * c->tdivzstepv + du * c->tdivzstepu };
-	float       zi = c->ziorigin + dv * c->zistepv + du * c->zistepu;
-
-	int32x2_t st = vadd_s32( vcvt_s32_f32( vmul_n_f32( stdivz, (float)0x10000 / zi )), adjust );
-	st = vmax_s32( vmin_s32( st, most ), vdup_n_s32( 0 ));
-
 // the texels' places, in pairs: x0 has those of the first two pixels
 #define SPAN_PLACES( ststep ) \
 	const int32x4_t s0 = vmlaq_lane_s32( vdupq_lane_s32( st, 0 ), iota, ststep, 0 ); \
@@ -327,27 +298,17 @@ static void R_SolidSpan( const spancmd_t *c, const spanitem_t *span )
 	const uint64x2_t hi = vreinterpretq_u64_u32( vmlal_u16( vmovl_u16( vget_high_u16( si )), vget_high_u16( ti ), width ))
 #define SPAN_PAIR( i, x ) pdest[i] = texture[(uint32_t)( x )]; pdest[i + 1] = texture[( x ) >> 32]
 
-	for( ; count > 8; count -= 8, pdest += 8 )
-	{
-		stdivz = vadd_f32( stdivz, step8 );
-		zi += zi8;
-
-		int32x2_t next = vadd_s32( vcvt_s32_f32( vmul_n_f32( stdivz, (float)0x10000 / zi )), adjust );
-		next = vmax_s32( vmin_s32( next, most ), least );
-
-		const int32x2_t ststep = vshr_n_s32( vsub_s32( next, st ), 3 );
-		SPAN_PLACES( ststep );
-		st = vadd_s32( st, vshl_n_s32( ststep, 3 ));
-
-		const uint64_t x0 = vgetq_lane_u64( lo, 0 ), x1 = vgetq_lane_u64( lo, 1 );
-		const uint64_t x2 = vgetq_lane_u64( hi, 0 ), x3 = vgetq_lane_u64( hi, 1 );
-
-		// (all are read first: the compiler can write them in pairs, then)
-		const pixel_t p0 = texture[(uint32_t)x0], p1 = texture[x0 >> 32], p2 = texture[(uint32_t)x1], p3 = texture[x1 >> 32];
-		const pixel_t p4 = texture[(uint32_t)x2], p5 = texture[x2 >> 32], p6 = texture[(uint32_t)x3], p7 = texture[x3 >> 32];
-		pdest[0] = p0; pdest[1] = p1; pdest[2] = p2; pdest[3] = p3;
-		pdest[4] = p4; pdest[5] = p5; pdest[6] = p6; pdest[7] = p7;
-	}
+// the last pixels, 8 at most
+static inline __attribute__(( always_inline )) void R_SolidEnd( const spancmd_t *c, pixel_t *pdest, int count, int32x2_t st, float32x2_t stdivz, float zi )
+{
+	// a / d as C does it: a * inverse[d][0] >> inverse[d][1], and one more if a < 0
+	static const int inverse[8][2] = { { 0, 0 }, { 1, 0 }, { 1, -1 }, { 1431655766, -32 }, { 1, -2 },
+		{ 1717986919, -33 }, { 1431655766, -33 }, { 1227133514, -33 } };
+	static const int32x4_t iota = { 0, 1, 2, 3 };
+	const pixel_t     *texture = c->texture;
+	const uint16x4_t  width = vdup_n_u16( c->width );
+	const int32x2_t   adjust = { c->sadjust, c->tadjust }, most = { c->smax, c->tmax }, least = vdup_n_s32( 8 );
+	const float32x2_t step = { c->sdivzstepu, c->tdivzstepu };
 
 	// the last ones: up to the last pixel itself, so as not to step off the polygon
 	const float last = (float)( count - 1 );
@@ -392,11 +353,132 @@ static void R_SolidSpan( const spancmd_t *c, const spanitem_t *span )
 	}
 	else if( count == 1 )
 		pdest[0] = texture[(uint32_t)x];
+}
+
+/*
+==============
+R_SolidSpan
+
+R_SpanStyle( SPAN_SOLID ) for the Pi, the same to the bit: it works out where the
+texels are for eight pixels at once. Most of the drawing is this: walls and sky
+==============
+*/
+static void R_SolidSpan( const spancmd_t *c, const spanitem_t *span )
+{
+	static const int32x4_t iota = { 0, 1, 2, 3 };
+	pixel_t           *pdest = d_viewbuffer + r_screenwidth * span->v + span->u;
+	const pixel_t     *texture = c->texture;
+	const uint16x4_t  width = vdup_n_u16( c->width );
+	const int32x2_t   adjust = { c->sadjust, c->tadjust }, most = { c->smax, c->tmax }, least = vdup_n_s32( 8 );
+	const float32x2_t step = { c->sdivzstepu, c->tdivzstepu }, step8 = vmul_n_f32( step, 8 );
+	const float       zi8 = c->zistepu * 8, du = (float)span->u, dv = (float)span->v;
+	int               count = span->count;
+
+	float32x2_t stdivz = { c->sdivzorigin + dv * c->sdivzstepv + du * c->sdivzstepu,
+		c->tdivzorigin + dv * c->tdivzstepv + du * c->tdivzstepu };
+	float       zi = c->ziorigin + dv * c->zistepv + du * c->zistepu;
+
+	int32x2_t st = vadd_s32( vcvt_s32_f32( vmul_n_f32( stdivz, (float)0x10000 / zi )), adjust );
+	st = vmax_s32( vmin_s32( st, most ), vdup_n_s32( 0 ));
+
+	for( ; count > 8; count -= 8, pdest += 8 )
+	{
+		stdivz = vadd_f32( stdivz, step8 );
+		zi += zi8;
+
+		int32x2_t next = vadd_s32( vcvt_s32_f32( vmul_n_f32( stdivz, (float)0x10000 / zi )), adjust );
+		next = vmax_s32( vmin_s32( next, most ), least );
+
+		const int32x2_t ststep = vshr_n_s32( vsub_s32( next, st ), 3 );
+		SPAN_PLACES( ststep );
+		st = vadd_s32( st, vshl_n_s32( ststep, 3 ));
+
+		const uint64_t x0 = vgetq_lane_u64( lo, 0 ), x1 = vgetq_lane_u64( lo, 1 );
+		const uint64_t x2 = vgetq_lane_u64( hi, 0 ), x3 = vgetq_lane_u64( hi, 1 );
+
+		// (all are read first: the compiler can write them in pairs, then)
+		const pixel_t p0 = texture[(uint32_t)x0], p1 = texture[x0 >> 32], p2 = texture[(uint32_t)x1], p3 = texture[x1 >> 32];
+		const pixel_t p4 = texture[(uint32_t)x2], p5 = texture[x2 >> 32], p6 = texture[(uint32_t)x3], p7 = texture[x3 >> 32];
+		pdest[0] = p0; pdest[1] = p1; pdest[2] = p2; pdest[3] = p3;
+		pdest[4] = p4; pdest[5] = p5; pdest[6] = p6; pdest[7] = p7;
+	}
+
+	R_SolidEnd( c, pdest, count, st, stdivz, zi );
+}
+
+/*
+==============
+R_SolidSpanApart
+
+R_SolidSpan to the bit, but first where in the texture every eighth pixel is, and then the
+pixels. A division takes long, and the next eight waited for all of it: see R_FetchRow
+==============
+*/
+static void R_SolidSpanApart( const spancmd_t *c, const spanitem_t *span )
+{
+	const int blocks = ( span->count - 1 ) / 8; // whole ones: the last pixels are R_SolidSpan's
+
+	if( blocks < 2 || blocks > 255 )
+	{
+		R_SolidSpan( c, span );
+		return;
+	}
+
+	static const int32x4_t iota = { 0, 1, 2, 3 };
+	pixel_t           *pdest = d_viewbuffer + r_screenwidth * span->v + span->u;
+	const pixel_t     *texture = c->texture;
+	const uint16x4_t  width = vdup_n_u16( c->width );
+	const int32x2_t   adjust = { c->sadjust, c->tadjust }, most = { c->smax, c->tmax }, least = vdup_n_s32( 8 );
+	const float32x2_t step = { c->sdivzstepu, c->tdivzstepu }, step8 = vmul_n_f32( step, 8 );
+	const float       zi8 = c->zistepu * 8, du = (float)span->u, dv = (float)span->v;
+	int32x2_t         at[256], steps[256];
+
+	float32x2_t stdivz = { c->sdivzorigin + dv * c->sdivzstepv + du * c->sdivzstepu,
+		c->tdivzorigin + dv * c->tdivzstepv + du * c->tdivzstepu };
+	float       zi = c->ziorigin + dv * c->zistepv + du * c->zistepu;
+	int32x2_t   st = vadd_s32( vcvt_s32_f32( vmul_n_f32( stdivz, (float)0x10000 / zi )), adjust );
+
+	st = vmax_s32( vmin_s32( st, most ), vdup_n_s32( 0 ));
+	for( int i = 0; i < blocks; i++ )
+	{
+		stdivz = vadd_f32( stdivz, step8 );
+		zi += zi8;
+
+		int32x2_t next = vadd_s32( vcvt_s32_f32( vmul_n_f32( stdivz, (float)0x10000 / zi )), adjust );
+		next = vmax_s32( vmin_s32( next, most ), least );
+		at[i] = st;
+		steps[i] = vshr_n_s32( vsub_s32( next, st ), 3 );
+		st = vadd_s32( st, vshl_n_s32( steps[i], 3 ));
+	}
+
+	for( int i = 0; i < blocks; i++, pdest += 8 )
+	{
+		const int32x2_t  ststep = steps[i], ststep4 = vshl_n_s32( ststep, 2 );
+		const uint32x4_t s0 = vreinterpretq_u32_s32( vmlaq_lane_s32( vdupq_lane_s32( at[i], 0 ), iota, ststep, 0 ));
+		const uint32x4_t t0 = vreinterpretq_u32_s32( vmlaq_lane_s32( vdupq_lane_s32( at[i], 1 ), iota, ststep, 1 ));
+		const uint32x4_t s1 = vaddq_u32( s0, vreinterpretq_u32_s32( vdupq_lane_s32( ststep4, 0 )));
+		const uint32x4_t t1 = vaddq_u32( t0, vreinterpretq_u32_s32( vdupq_lane_s32( ststep4, 1 )));
+		const uint64x2_t lo = vreinterpretq_u64_u32( vmlal_u16( vshrq_n_u32( s0, 16 ), vshrn_n_u32( t0, 16 ), width ));
+		const uint64x2_t hi = vreinterpretq_u64_u32( vmlal_u16( vshrq_n_u32( s1, 16 ), vshrn_n_u32( t1, 16 ), width ));
+		const uint64_t x0 = vgetq_lane_u64( lo, 0 ), x1 = vgetq_lane_u64( lo, 1 ), x2 = vgetq_lane_u64( hi, 0 ), x3 = vgetq_lane_u64( hi, 1 );
+		const pixel_t p0 = texture[(uint32_t)x0], p1 = texture[x0 >> 32], p2 = texture[(uint32_t)x1], p3 = texture[x1 >> 32];
+		const pixel_t p4 = texture[(uint32_t)x2], p5 = texture[x2 >> 32], p6 = texture[(uint32_t)x3], p7 = texture[x3 >> 32];
+
+		pdest[0] = p0; pdest[1] = p1; pdest[2] = p2; pdest[3] = p3;
+		pdest[4] = p4; pdest[5] = p5; pdest[6] = p6; pdest[7] = p7;
+	}
+
+	R_SolidEnd( c, pdest, span->count - blocks * 8, st, stdivz, zi );
+}
 #undef SPAN_PAIR
 #undef SPAN_PLACES
-}
 #else
 static void R_SolidSpan( const spancmd_t *c, const spanitem_t *span )
+{
+	R_SpanStyle( c, span, SPAN_SOLID );
+}
+
+static void R_SolidSpanApart( const spancmd_t *c, const spanitem_t *span )
 {
 	R_SpanStyle( c, span, SPAN_SOLID );
 }
@@ -559,11 +641,16 @@ static void R_DrawFlatSpan( const spancmd_t *c, const spanitem_t *span )
 	}
 }
 
-static void R_DrawSurfaceSpan( const spancmd_t *c, const spanitem_t *span )
+static void R_DrawSurfaceSpan( const spancmd_t *c, const spanitem_t *span, qboolean apart )
 {
 	switch( c->style )
 	{
-	case SPAN_SOLID: R_SpanDepth( c, span ); R_SolidSpan( c, span ); break;
+	case SPAN_SOLID:
+		R_SpanDepth( c, span );
+		if( apart )
+			R_SolidSpanApart( c, span );
+		else R_SolidSpan( c, span );
+		break;
 	case SPAN_FILTERED: R_SpanDepth( c, span ); R_SpanStyle( c, span, SPAN_FILTERED ); break;
 	case SPAN_FLAT: R_DrawFlatSpan( c, span ); break;
 	case SPAN_ALPHA: R_SpanStyle( c, span, SPAN_ALPHA ); break;
@@ -654,16 +741,49 @@ static inline __attribute__(( always_inline )) void R_TrianglePixels4( pixel_t *
 
 /*
 ==============
-R_GlowRow
+R_FetchRow
 
-A line of a triangle that adds its light to what is there, as bright at one end as at
-the other: lightning, sparks, glows. On arriving on Xen that is three and a half
-screens of pixels a frame, so there are eight of them at once. The light has 8 bits
-here, not 16
-
-Up to seven pixels past its end are read, and written as they were
+The texels of a line of pixels, evenly spaced, before anything is done with them. In one
+go with the light and the blending, eight pixels are a chain of a hundred instructions
+that each wait for the one before, and a Pi 4 looks 128 ahead: it can't begin with the
+next eight. Written out, there are none beyond the end: those up to a multiple of 8 are 0
 ==============
 */
+#define FETCH_PIXELS 64 // at a time
+
+static void R_FetchRow( pixel_t *out, const pixel_t *skin, int width, uint s, uint t, uint sstep, uint tstep, int count )
+{
+#ifdef __ARM_NEON
+	static const uint32x4_t along = { 0, 1, 2, 3 };
+	const uint32x4_t s4 = vdupq_n_u32( sstep * 4 ), t4 = vdupq_n_u32( tstep * 4 ), s8 = vaddq_u32( s4, s4 ), t8 = vaddq_u32( t4, t4 );
+	const uint16x4_t w = vdup_n_u16( width );
+	uint32x4_t s0 = vmlaq_n_u32( vdupq_n_u32( s ), along, sstep ), t0 = vmlaq_n_u32( vdupq_n_u32( t ), along, tstep );
+	uint32x4_t s1 = vaddq_u32( s0, s4 ), t1 = vaddq_u32( t0, t4 );
+
+	s += sstep * ( count & ~7 );
+	t += tstep * ( count & ~7 );
+	for( ; count >= 8; count -= 8, out += 8 )
+	{
+		const uint64x2_t lo = vreinterpretq_u64_u32( vmlal_u16( vshrq_n_u32( s0, 16 ), vshrn_n_u32( t0, 16 ), w ));
+		const uint64x2_t hi = vreinterpretq_u64_u32( vmlal_u16( vshrq_n_u32( s1, 16 ), vshrn_n_u32( t1, 16 ), w ));
+		const uint64_t x0 = vgetq_lane_u64( lo, 0 ), x1 = vgetq_lane_u64( lo, 1 ), x2 = vgetq_lane_u64( hi, 0 ), x3 = vgetq_lane_u64( hi, 1 );
+		const pixel_t p0 = skin[(uint32_t)x0], p1 = skin[x0 >> 32], p2 = skin[(uint32_t)x1], p3 = skin[x1 >> 32];
+		const pixel_t p4 = skin[(uint32_t)x2], p5 = skin[x2 >> 32], p6 = skin[(uint32_t)x3], p7 = skin[x3 >> 32];
+
+		out[0] = p0; out[1] = p1; out[2] = p2; out[3] = p3;
+		out[4] = p4; out[5] = p5; out[6] = p6; out[7] = p7;
+		s0 = vaddq_u32( s0, s8 );
+		s1 = vaddq_u32( s1, s8 );
+		t0 = vaddq_u32( t0, t8 );
+		t1 = vaddq_u32( t1, t8 );
+	}
+#endif
+	if( count <= 0 )
+		return;
+	for( int i = 0; i < ( ( count + 7 ) & ~7 ); i++, s += sstep, t += tstep )
+		out[i] = i < count ? skin[( s >> 16 ) + ( t >> 16 ) * width] : 0;
+}
+
 // each byte times light + 1, / 256, rounded. The light twice, for two pixels
 static inline __attribute__(( always_inline )) byte16 R_Shine4( uint4 p, uint64_t light )
 {
@@ -684,7 +804,83 @@ static inline __attribute__(( always_inline )) byte16 R_Shine4( uint4 p, uint64_
 #endif
 }
 
-static inline __attribute__(( always_inline )) void R_GlowRow( const tricmd_t *c, pixel_t *pdest, const short *pz, int count, uint s, uint t, uint light, uint zi, const qboolean depth )
+/*
+==============
+R_ShineRow
+
+R_GlowRow below, to the bit, from texels that are there already
+==============
+*/
+static inline __attribute__(( always_inline )) void R_ShineRow( pixel_t *pdest, const short *pz, const pixel_t *texels, int count, uint zi, uint zstep, pixel_t on, uint64_t lights, const qboolean bright, const qboolean depth )
+{
+#ifdef __ARM_NEON
+	static const uint32x4_t along = { 0, 1, 2, 3 };
+	const uint8x16_t some = vreinterpretq_u8_u32( vdupq_n_u32( on ));
+	const uint8x8_t  l = vcreate_u8( lights );
+	const uint8x16_t l2 = vcombine_u8( l, l );
+	const uint32x4_t z8 = vdupq_n_u32( zstep * 8 );
+	uint32x4_t z0 = vmlaq_n_u32( vdupq_n_u32( zi ), along, zstep ), z1 = vaddq_u32( z0, vdupq_n_u32( zstep * 4 ));
+
+	for( ; count > 0; count -= 8, pdest += 8, pz += 8, texels += 8 )
+	{
+		uint8x16_t a = vandq_u8( vld1q_u8( (const uint8_t *)texels ), some ), b = vandq_u8( vld1q_u8( (const uint8_t *)( texels + 4 )), some );
+
+		if( depth )
+		{
+			const int16x8_t z = vreinterpretq_s16_u16( vshrn_high_n_u32( vshrn_n_u32( z0, 16 ), z1, 16 ));
+			const int16x8_t seen = vreinterpretq_s16_u16( vcgeq_s16( z, vld1q_s16( pz )));
+
+			a = vandq_u8( a, vreinterpretq_u8_s32( vmovl_s16( vget_low_s16( seen ))));
+			b = vandq_u8( b, vreinterpretq_u8_s32( vmovl_high_s16( seen )));
+			z0 = vaddq_u32( z0, z8 );
+			z1 = vaddq_u32( z1, z8 );
+		}
+		if( !bright )
+		{
+			const uint16x8_t a0 = vaddw_u8( vmull_u8( vget_low_u8( a ), l ), vget_low_u8( a )), a1 = vaddw_high_u8( vmull_high_u8( a, l2 ), a );
+			const uint16x8_t b0 = vaddw_u8( vmull_u8( vget_low_u8( b ), l ), vget_low_u8( b )), b1 = vaddw_high_u8( vmull_high_u8( b, l2 ), b );
+
+			a = vrshrn_high_n_u16( vrshrn_n_u16( a0, 8 ), a1, 8 );
+			b = vrshrn_high_n_u16( vrshrn_n_u16( b0, 8 ), b1, 8 );
+		}
+		vst1q_u8( (uint8_t *)pdest, vqaddq_u8( vld1q_u8( (const uint8_t *)pdest ), a ));
+		vst1q_u8( (uint8_t *)( pdest + 4 ), vqaddq_u8( vld1q_u8( (const uint8_t *)( pdest + 4 )), b ));
+	}
+#else
+	for( ; count > 0; count -= 4, pdest += 4, pz += 4, texels += 4, zi += zstep * 4 )
+	{
+		uint4 p, was;
+
+		memcpy( &p, texels, sizeof( p ));
+		memcpy( &was, pdest, sizeof( was ));
+		p &= on;
+		for( int i = 0; i < 4 && depth; i++ )
+		{
+			if( (int)( zi + i * zstep ) >> 16 < pz[i] )
+				p[i] = 0;
+		}
+
+		const byte16 add = bright ? (byte16)p : R_Shine4( p, lights ), sum = add + (byte16)was;
+
+		was = (uint4)( sum | (byte16)( sum < add ));
+		memcpy( pdest, &was, sizeof( was ));
+	}
+#endif
+}
+
+/*
+==============
+R_GlowRow
+
+A line of a triangle that adds its light to what is there, as bright at one end as at
+the other: lightning, sparks, glows. On arriving on Xen that is three and a half
+screens of pixels a frame, so there are eight of them at once. The light has 8 bits
+here, not 16
+
+Up to seven pixels past its end are read, and written as they were
+==============
+*/
+static inline __attribute__(( always_inline )) void R_GlowRow( const tricmd_t *c, pixel_t *pdest, const short *pz, int count, uint s, uint t, uint light, uint zi, const qboolean depth, const qboolean apart )
 {
 	const uint4  along = { 0, 1, 2, 3 };
 	const uint   sstep = c->sstepx, tstep = c->tstepx, zstep = c->zstepx;
@@ -706,6 +902,22 @@ static inline __attribute__(( always_inline )) void R_GlowRow( const tricmd_t *c
 		return;
 
 	const uint64_t lights = (uint64_t)lit << 32 | lit;
+
+	if( apart )
+	{
+		const qboolean bright = ( lit & on ) == ( on & 0xFFFFFF );
+		pixel_t texels[FETCH_PIXELS];
+
+		for( int n; count > 0; count -= n, pdest += n, pz += n, s += sstep * n, t += tstep * n, zi += zstep * n )
+		{
+			n = Q_min( count, FETCH_PIXELS );
+			R_FetchRow( texels, c->skin, c->width, s, t, sstep, tstep, n );
+			if( bright )
+				R_ShineRow( pdest, pz, texels, n, zi, zstep, on, lights, true, depth );
+			else R_ShineRow( pdest, pz, texels, n, zi, zstep, on, lights, false, depth );
+		}
+		return;
+	}
 
 	for( ; count > 0; count -= 8, pdest += 8, pz += 8, s += sstep * 8, t += tstep * 8, z0 += zstep * 8, z1 += zstep * 8 )
 	{
@@ -787,7 +999,7 @@ static inline void R_NextLine( triside_t *side )
 	}
 }
 
-static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricmd_t *c, int first, int last, int from, int to, const triangle_style_t style )
+static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricmd_t *c, int first, int last, qboolean apart, const triangle_style_t style )
 {
 	const uint tintr = c->tint[0], tintg = c->tint[1], tintb = c->tint[2];
 	const uint coloralpha = c->alpha;
@@ -825,9 +1037,6 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 			right = swap;
 		}
 
-		left = Q_max( left, from );
-		right = Q_min( right, to );
-
 		const int count = right - left;
 
 		if( count <= 0 )
@@ -853,7 +1062,7 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 
 		if(( style == TRI_ADDITIVE || style == TRI_GLOW ) && inside && !c->lstepx && count >= 4 && left + (( count + 7 ) & ~7 ) <= r_screenwidth )
 		{
-			R_GlowRow( c, pdest, pz, count, s, t, light, zi, style != TRI_GLOW );
+			R_GlowRow( c, pdest, pz, count, s, t, light, zi, style != TRI_GLOW, apart );
 			continue;
 		}
 
@@ -865,6 +1074,7 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 			const pixel_t *skin = c->skin;
 			const uint4 along = { 0, 1, 2, 3 };
 			uint4 zi4 = zi + zstep * along, light4[3], lightstep[3];
+			pixel_t texels[FETCH_PIXELS];
 
 			for( int j = 0; j < 3; j++ )
 			{
@@ -878,7 +1088,13 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 			{
 				uint4 texel = { 0 }; // (nothing there: not drawn)
 
-				if( likely( i + 4 <= count ))
+				if( apart )
+				{
+					if( !( i % FETCH_PIXELS ))
+						R_FetchRow( texels, skin, width, s + i * sstep, t + i * tstep, sstep, tstep, Q_min( count - i, FETCH_PIXELS ));
+					memcpy( &texel, &texels[i % FETCH_PIXELS], sizeof( texel ));
+				}
+				else if( likely( i + 4 <= count ))
 				{
 					for( int j = 0; j < 4; j++, s += sstep, t += tstep )
 						texel[j] = skin[( s >> 16 ) + ( t >> 16 ) * width];
@@ -892,6 +1108,11 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 			}
 			light += i * lstep;
 			zi += i * zstep;
+			if( apart )
+			{
+				s += Q_min( i, count ) * sstep;
+				t += Q_min( i, count ) * tstep;
+			}
 		}
 
 		for( ; i < count; i++, s += c->sstepx, t += c->tstepx, light += c->lstepx, zi += c->zstepx )
@@ -943,17 +1164,17 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 	}
 }
 
-static void R_DrawTriangleLines( const tricmd_t *c, int first, int last, int from, int to )
+static void R_DrawTriangleLines( const tricmd_t *c, int first, int last, qboolean apart )
 {
 	switch( c->style )
 	{
-	case TRI_FILL: R_TriangleStyle( c, first, last, from, to, TRI_FILL ); break;
-	case TRI_BLENDED: R_TriangleStyle( c, first, last, from, to, TRI_BLENDED ); break;
-	case TRI_TEXTURE_BLENDED: R_TriangleStyle( c, first, last, from, to, TRI_TEXTURE_BLENDED ); break;
-	case TRI_ADDITIVE: R_TriangleStyle( c, first, last, from, to, TRI_ADDITIVE ); break;
-	case TRI_TEXTURE_ADDITIVE: R_TriangleStyle( c, first, last, from, to, TRI_TEXTURE_ADDITIVE ); break;
-	case TRI_GLOW: R_TriangleStyle( c, first, last, from, to, TRI_GLOW ); break;
-	case TRI_ENTITY_BLENDED: R_TriangleStyle( c, first, last, from, to, TRI_ENTITY_BLENDED ); break;
+	case TRI_FILL: R_TriangleStyle( c, first, last, apart, TRI_FILL ); break;
+	case TRI_BLENDED: R_TriangleStyle( c, first, last, apart, TRI_BLENDED ); break;
+	case TRI_TEXTURE_BLENDED: R_TriangleStyle( c, first, last, apart, TRI_TEXTURE_BLENDED ); break;
+	case TRI_ADDITIVE: R_TriangleStyle( c, first, last, apart, TRI_ADDITIVE ); break;
+	case TRI_TEXTURE_ADDITIVE: R_TriangleStyle( c, first, last, apart, TRI_TEXTURE_ADDITIVE ); break;
+	case TRI_GLOW: R_TriangleStyle( c, first, last, apart, TRI_GLOW ); break;
+	case TRI_ENTITY_BLENDED: R_TriangleStyle( c, first, last, apart, TRI_ENTITY_BLENDED ); break;
 	}
 }
 
@@ -1069,60 +1290,49 @@ static void R_DrawSkySpan( const spanqueue_t *q, const spanitem_t *span )
 
 /*
 ==============
-R_DrawTriangles
-
-The triangles from r on, up to something else: returns the last. If they cover the strip
-many times over (lightning, smoke), then in tiles, all of them in one before the next: a
-strip and its depth are 120 KB, a Pi 4's core has a cache of 32, and each triangle would
-have to wait for its pixels anew
+What is best on a Pi a PC can't say: it is being measured. Even and odd frames draw walls and
+triangles in two ways, and slow-frames.txt has what a pixel took of each. Without that log:
+the new way
 ==============
 */
-// with 16 lines, and their depth, 256 are 24 KB. Which is best on a Pi is being measured:
-// each frame another, and the time and (about) the pixels of each for slow-frames.txt
-static const int tile_widths[3] = { 1 << 16, 512, 256 };
+EXPORT struct { _Atomic uint64_t nanoseconds[2][2], pixels[2][2], on; } r_tryout; // walls, triangles; old, new. (slow_rpi.c)
 
-EXPORT struct { _Atomic uint64_t nanoseconds[3], pixels[3]; } r_tilestats; // (slow_rpi.c)
+static int R_TryoutWay( void )
+{
+	return r_tryout.on ? tr.realframecount & 1 : 1;
+}
 
+static double R_TryoutTime( void )
+{
+	return r_tryout.on ? gEngfuncs.pfnTime() : 0.0;
+}
+
+static void R_CountTryout( int what, int way, double started, uint64_t pixels )
+{
+	if( !r_tryout.on )
+		return;
+	atomic_fetch_add( &r_tryout.nanoseconds[what][way], (uint64_t)(( gEngfuncs.pfnTime() - started ) * 1e9 ));
+	atomic_fetch_add( &r_tryout.pixels[what][way], pixels );
+}
+
+// the triangles from r on, up to something else: returns the last
 static const spanitem_t *R_DrawTriangles( const spanqueue_t *q, const spanitem_t *r, const spanitem_t *end, int strip )
 {
-	const int first = strip << STRIP_SHIFT, last = first + ( 1 << STRIP_SHIFT );
-	const spanitem_t *next;
-	int pixels = 0; // about
+	const int    first = strip << STRIP_SHIFT, last = first + ( 1 << STRIP_SHIFT ), way = R_TryoutWay();
+	const double started = R_TryoutTime();
+	int64_t      pixels = 0; // about
 
-	for( next = r; next < end && next->count < 0; next++ )
+	for( ; r < end && r->count < 0; r++ )
 	{
-		const tricmd_t *c = &q->tris[next->cmd];
+		const tricmd_t *c = &q->tris[r->cmd];
 		const int lines = Q_min( last, c->v[2] ) - Q_max( first, c->v[0] );
 		const int width = Q_max( c->u[0], Q_max( c->u[1], c->u[2] )) - Q_min( c->u[0], Q_min( c->u[1], c->u[2] ));
 
 		pixels += lines * width / 2;
+		R_DrawTriangleLines( c, first, last, way );
 	}
-
-	if( pixels < 2 * vid.width << STRIP_SHIFT )
-	{
-		for( ; r < next; r++ )
-			R_DrawTriangleLines( &q->tris[r->cmd], first, last, 0, vid.width );
-		return next - 1;
-	}
-
-	const int    way = tr.realframecount % 3, width = tile_widths[way];
-	const double started = gEngfuncs.pfnTime();
-
-	for( int from = 0; from < vid.width; from += width )
-	{
-		const int to = Q_min( from + width, vid.width );
-
-		for( const spanitem_t *t = r; t < next; t++ )
-		{
-			const tricmd_t *c = &q->tris[t->cmd];
-
-			if(( c->u[0] < to || c->u[1] < to || c->u[2] < to ) && ( c->u[0] >= from || c->u[1] >= from || c->u[2] >= from ))
-				R_DrawTriangleLines( c, first, last, from, to );
-		}
-	}
-	atomic_fetch_add( &r_tilestats.nanoseconds[way], (uint64_t)(( gEngfuncs.pfnTime() - started ) * 1e9 ));
-	atomic_fetch_add( &r_tilestats.pixels[way], pixels );
-	return next - 1;
+	R_CountTryout( 1, way, started, pixels );
+	return r - 1;
 }
 
 static void R_DrawStrips( void *arg )
@@ -1148,6 +1358,10 @@ static void R_DrawStrips( void *arg )
 		{
 			const scanspans_t *w = q->world[n];
 
+			const int    way = R_TryoutWay();
+			const double started = R_TryoutTime();
+			uint64_t     pixels = 0;
+
 			end = &w->items[w->strips[strip + 1]];
 			for( const spanitem_t *r = &w->items[w->strips[strip]]; r < end; r++ )
 			{
@@ -1157,8 +1371,10 @@ static void R_DrawStrips( void *arg )
 					continue;
 				if( q->cmds[cmd].style == SPAN_SKY )
 					R_DrawSkySpan( q, r );
-				else R_DrawSurfaceSpan( &q->cmds[cmd], r );
+				else R_DrawSurfaceSpan( &q->cmds[cmd], r, way );
+				pixels += r->count;
 			}
+			R_CountTryout( 0, way, started, pixels );
 		}
 
 		end = &q->sorted[q->first[strip + 1]];
@@ -1168,7 +1384,7 @@ static void R_DrawStrips( void *arg )
 				r = R_DrawTriangles( q, r, end, strip );
 			else if( q->cmds[r->cmd].style == SPAN_SKY )
 				R_DrawSkySpan( q, r );
-			else R_DrawSurfaceSpan( &q->cmds[r->cmd], r );
+			else R_DrawSurfaceSpan( &q->cmds[r->cmd], r, true );
 		}
 	}
 }
@@ -1592,7 +1808,7 @@ void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalver
 
 	if( vid.is2d )
 	{
-		R_DrawTriangleLines( t, 0, vid.height, 0, vid.width );
+		R_DrawTriangleLines( t, 0, vid.height, true );
 		return;
 	}
 
