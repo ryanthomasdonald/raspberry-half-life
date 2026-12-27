@@ -67,6 +67,7 @@ typedef struct
 static picture_t  pictures[MAX_PICTURES];
 static int        numpictures;
 static atomic_int nextstrip;
+static int        numscaled;
 
 /*
 =============
@@ -190,12 +191,108 @@ static void R_DrawRow( pixel_t *dest, const pixel_t *source, const picture_t *pi
 
 /*
 =============
+R_ScaleTexels
+
+A picture at another size: each pixel is the average of just what it covers, parts of
+texels included. Smaller, nothing gets lost; larger, texels stay sharp, but none is wider
+than the next. With alpha, by it: what can't be seen has no colour
+=============
+*/
+#define MAX_SCALED 2048 // texels in a row
+
+static inline __attribute__(( always_inline )) void R_WeighRow( uint64_t *column, const pixel_t *src, int count, uint weight, const qboolean alpha )
+{
+	const byte16  zero = { 0 };
+	const ushort8 w = (ushort8){ 0 } + (uint16_t)weight;
+
+	for( ; count > 0; count -= 4, src += 4, column += 4 )
+	{
+		uint4   p = { 0 };
+		ushort8 lo, hi;
+
+		if( count >= 4 )
+			memcpy( &p, src, sizeof( p ));
+		else memcpy( &p, src, count * sizeof( *src ));
+		if( alpha )
+			p = R_Fade4( p, p >> 24 ) | ( p & PIXEL_OPAQUE );
+		memcpy( &lo, column, sizeof( lo ));
+		memcpy( &hi, column + 2, sizeof( hi ));
+		lo += w * (ushort8)__builtin_shuffle( (byte16)p, zero, (byte16){ 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23 } );
+		hi += w * (ushort8)__builtin_shuffle( (byte16)p, zero, (byte16){ 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31 } );
+		memcpy( column, &lo, sizeof( lo ));
+		memcpy( column + 2, &hi, sizeof( hi ));
+	}
+}
+
+// how much of pixel i, of 256, is before the end of texel t: size texels on count pixels
+static inline uint R_Covered( int i, int t, int size, int count )
+{
+	const int part = ( t + 1 ) * count - i * size; // in texels of 1 / count
+
+	return part >= size ? 256 : ( part * 256 + size / 2 ) / size;
+}
+
+static void R_ScaleTexels( pixel_t *dst, int w, int h, const pixel_t *src, int pitch, int sw, int th, const qboolean alpha )
+{
+	static uint64_t column[MAX_SCALED + 4]; // a texel's channels, 16 bits each
+
+	for( int y = 0; y < h; y++ )
+	{
+		// first down, all columns at once
+		memset( column, 0, sw * sizeof( *column ));
+		for( uint v = y * th / h, from = 0; from < 256; v++ )
+		{
+			const uint to = R_Covered( y, v, th, h );
+
+			if( to > from )
+			{
+				if( alpha )
+					R_WeighRow( column, src + v * pitch, sw, to - from, true );
+				else R_WeighRow( column, src + v * pitch, sw, to - from, false );
+			}
+			from = to;
+		}
+
+		for( int x = 0; x < w; x++ ) // then across
+		{
+			uint c[4] = { 0x8000, 0x8000, 0x8000, 0x8000 };
+
+			for( uint u = x * sw / w, from = 0; from < 256; u++ )
+			{
+				const uint to = R_Covered( x, u, sw, w ), part = to - from;
+
+				for( int i = 0; i < 4; i++ )
+					c[i] += ( column[u] >> 16 * i & 0xFFFF ) * part;
+				from = to;
+			}
+
+			pixel_t p = c[0] >> 16 | c[1] >> 16 << 8 | c[2] >> 16 << 16 | PIXEL_OPAQUE;
+
+			if( alpha )
+			{
+				const uint a = c[3] >> 16;
+
+				if( a == 0 )
+					p = 0;
+				else if( a < 255 )
+				{
+					p = a << 24;
+					for( int i = 0; i < 3; i++ )
+						p |= Q_min((( c[i] >> 16 ) * 255 + a / 2 ) / a, 255 ) << 8 * i;
+				}
+			}
+			*dst++ = p;
+		}
+	}
+}
+
+/*
+=============
 R_SmallPicture
 
 The menu's background is 2560 pixels wide, in 77 pieces. To draw it at 960 all of it
-came through the memory, every frame, for one texel in seven. A picture that is drawn
-a good deal smaller than it is, and the same way twice, is made that size once: each
-pixel the average of the texels it stands for, which looks better as well
+came through the memory, every frame, for one texel in seven. A picture that isn't drawn at
+its own size, but the same way twice, is made that size once
 =============
 */
 #define SMALL_TEXELS ( 1 << 19 ) // a frame: the menu opens over some frames, not after a pause
@@ -205,39 +302,18 @@ uint r_smalltexels; // this frame
 void R_FreeSmallPicture( image_t *pic )
 {
 	if( pic->small.pixels )
-		R_FinishPictures(); // (it may be in the queue)
-	if( pic->small.pixels )
-		Mem_Free( pic->small.pixels );
-	memset( &pic->small, 0, sizeof( pic->small ));
-}
-
-static void R_SumRow( uint64_t *column, const pixel_t *src, int count )
-{
-	const byte16 zero = { 0 };
-
-	for( ; count >= 4; count -= 4, src += 4, column += 4 )
 	{
-		byte16  p;
-		ushort8 lo, hi;
-
-		memcpy( &p, src, sizeof( p ));
-		memcpy( &lo, column, sizeof( lo ));
-		memcpy( &hi, column + 2, sizeof( hi ));
-		lo += (ushort8)__builtin_shuffle( p, zero, (byte16){ 0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23 } );
-		hi += (ushort8)__builtin_shuffle( p, zero, (byte16){ 8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31 } );
-		memcpy( column, &lo, sizeof( lo ));
-		memcpy( column + 2, &hi, sizeof( hi ));
+		R_FinishPictures(); // (it may be in the queue)
+		Mem_Free( pic->small.pixels );
 	}
-	for( ; count > 0; count--, src++, column++ )
-		*column += ( *src & 0xFF ) | (uint64_t)( *src >> 8 & 0xFF ) << 16 | (uint64_t)( *src >> 16 & 0xFF ) << 32;
+	memset( &pic->small, 0, sizeof( pic->small ));
 }
 
 static qboolean R_SmallPicture( image_t *pic, int w, int h, int s1, int t1, int s2, int t2 )
 {
 	const int sw = s2 - s1, th = t2 - t1;
 
-	// (up to 16 to one each way, or the sums below don't fit)
-	if( sw < w || th < h || sw * th < w * h * 2 || sw > w * 15 || th > h * 15 )
+	if(( sw == w && th == h ) || sw > MAX_SCALED )
 		return false;
 
 	if( pic->small.w != w || pic->small.h != h || pic->small.s1 != s1 || pic->small.t1 != t1 || pic->small.s2 != s2 || pic->small.t2 != t2 )
@@ -256,33 +332,39 @@ static qboolean R_SmallPicture( image_t *pic, int w, int h, int s1, int t1, int 
 		return true;
 	if( r_smalltexels >= SMALL_TEXELS )
 		return false;
-	r_smalltexels += sw * th;
+	r_smalltexels += Q_max( sw * th, w * h );
 
-	pixel_t  *dst = pic->small.pixels = Mem_Malloc( r_temppool, w * h * sizeof( pixel_t ));
-	uint64_t *column = Mem_Malloc( r_temppool, ( sw + 3 ) * sizeof( *column )); // a texel's channels, 16 bits each
-
-	for( int y = 0; y < h; y++ )
-	{
-		const int v0 = t1 + y * th / h, v1 = t1 + ( y + 1 ) * th / h;
-
-		// first down, all columns at once
-		memset( column, 0, sw * sizeof( *column ));
-		for( int v = v0; v < v1; v++ )
-			R_SumRow( column, pic->pixels[0] + v * pic->width + s1, sw );
-
-		for( int x = 0; x < w; x++ ) // then across
-		{
-			const int  u0 = x * sw / w, u1 = ( x + 1 ) * sw / w;
-			const uint n = ( u1 - u0 ) * ( v1 - v0 ), each = (( 1 << 24 ) + n - 1 ) / n; // (exact: n is 225 at most)
-			uint64_t   sum = 0x0001000100010001ull * ( n / 2 );
-
-			for( int u = u0; u < u1; u++ )
-				sum += column[u];
-			*dst++ = PIXEL_RGB( (uint64_t)( sum >> 32 & 0xFFFF ) * each >> 24, (uint64_t)( sum >> 16 & 0xFFFF ) * each >> 24, (uint64_t)( sum & 0xFFFF ) * each >> 24 );
-		}
-	}
-	Mem_Free( column );
+	pic->small.pixels = Mem_Malloc( r_temppool, w * h * sizeof( pixel_t ));
+	R_ScaleTexels( pic->small.pixels, w, h, pic->pixels[0] + t1 * pic->width + s1, pic->width, sw, th, false );
 	return true;
+}
+
+/*
+=============
+R_ScaledOnce
+
+The other small ones, and those with alpha (text): made for this one time
+=============
+*/
+#define SCALED_ONCE   16384 // pixels, at most
+#define SCALED_PIXELS ( 16 * SCALED_ONCE )
+
+static pixel_t scaled[SCALED_PIXELS];
+// numscaled: pixels in use, until R_FinishPictures
+
+static const pixel_t *R_ScaledOnce( int w, int h, const pixel_t *src, int pitch, int sw, int th, qboolean alpha )
+{
+	if(( sw == w && th == h ) || w * h > SCALED_ONCE || sw * th > SCALED_ONCE * 4 || sw > MAX_SCALED )
+		return NULL;
+
+	if( numscaled + w * h > SCALED_PIXELS )
+		R_FinishPictures();
+
+	pixel_t *dst = scaled + numscaled;
+
+	numscaled += w * h;
+	R_ScaleTexels( dst, w, h, src, pitch, sw, th, alpha );
+	return dst;
 }
 
 /*
@@ -429,6 +511,7 @@ void R_FinishPictures( void )
 			R_DrawPicture( &pictures[i], 0, vid.height );
 	}
 	numpictures = 0;
+	numscaled = 0;
 }
 
 static picture_t *R_QueuePicture( pickind_t kind, int x, int y, int w, int h )
@@ -515,12 +598,21 @@ static void R_DrawStretchPicImplementation( int x, int y, int w, int h, int s1, 
 	if( w <= 0 || (int)height <= 0 )
 		return;
 
-	const qboolean small = !transparent && skip == 0 && R_SmallPicture( pic, w, h, s1, t1, s2, t2 );
-	picture_t      *p = R_QueuePicture( PIC_PICTURE, x, y, w, height );
+	if( numpictures > MAX_PICTURES - 2 ) // (not between R_ScaledOnce and queueing it)
+		R_FinishPictures();
 
-	if( small )
+	const pixel_t *made = NULL;
+
+	if( skip == 0 && !transparent && R_SmallPicture( pic, w, h, s1, t1, s2, t2 ))
+		made = pic->small.pixels;
+	else if( skip == 0 )
+		made = R_ScaledOnce( w, h, buffer + t1 * pic->width + s1, pic->width, s2 - s1, t2 - t1, transparent );
+
+	picture_t *p = R_QueuePicture( PIC_PICTURE, x, y, w, height );
+
+	if( made )
 	{
-		p->texels = pic->small.pixels;
+		p->texels = made;
 		p->pitch = w;
 		p->fstep = 0x10000;
 		p->th = p->ph = 1;
@@ -563,7 +655,8 @@ void GAME_EXPORT R_DrawStretchPic( float x, float y, float w, float h, float s1,
 		return;
 	}
 
-	R_DrawStretchPicImplementation( x + vid.offset2d[0], y + vid.offset2d[1], w, h, width * s1, height * t1, width * s2, height * t2, pic );
+	// (the hundredth: 13.0 / 40 * 40 may be a little less than 13)
+	R_DrawStretchPicImplementation( x + vid.offset2d[0], y + vid.offset2d[1], w, h, width * s1 + 0.01f, height * t1 + 0.01f, width * s2 + 0.01f, height * t2 + 0.01f, pic );
 }
 
 /*
