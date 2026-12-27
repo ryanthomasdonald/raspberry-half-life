@@ -168,15 +168,29 @@ void R_Free_Video( void )
 		ref.dllFuncs.GL_ClearExtensions();
 }
 
+// Nothing chosen yet: half the screen each way (960x600 on 1920x1200) fills it, and the
+// display chip can enlarge it. A Pi 4 has time for that at 60 frames a second
+static void VID_FirstMode( int *w, int *h )
+{
+	*w = DEFAULT_WIDTH;
+	*h = DEFAULT_HEIGHT;
+
+	for( int i = 0; i < vid_rpi.num_modes; i++ )
+	{
+		if( vid_rpi.modes[i]->width * 2 == vid_rpi.info.log_w && vid_rpi.modes[i]->height * 2 == vid_rpi.info.log_h )
+		{
+			*w = vid_rpi.modes[i]->width;
+			*h = vid_rpi.modes[i]->height;
+		}
+	}
+}
+
 qboolean VID_SetMode( void )
 {
 	int w = window_width.value, h = window_height.value;
 
 	if( !VID_Fits( w, h ))
-	{
-		w = DEFAULT_WIDTH;
-		h = DEFAULT_HEIGHT;
-	}
+		VID_FirstMode( &w, &h );
 
 	return R_ChangeDisplaySettings( w, h, WINDOW_MODE_FULLSCREEN ) == rserr_ok;
 }
