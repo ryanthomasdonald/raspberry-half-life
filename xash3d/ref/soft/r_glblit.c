@@ -422,8 +422,9 @@ static qboolean R_AllocScreen( void )
 	if( !swblit.direct )
 		free( vid.buffer );
 	vid.buffer = NULL;
+	vid.stale = false;
 
-	// (only our own platform keeps its buffer in place, and readable)
+	// (only our own platform's buffers can be read as fast as they are written)
 	swblit.direct = false;
 #ifdef XASH_RPI
 	if( swblit.pLockBuffer == gEngfuncs.SW_LockBuffer && !swblit.rotate && swblit.bpp == 4 && swblit.stride == vid.width
@@ -439,8 +440,28 @@ static qboolean R_AllocScreen( void )
 	return vid.buffer && d_pzbuffer;
 }
 
+/*
+==============
+R_KeepPicture
+
+Whoever draws only a part of the screen counts on the last picture still being there.
+But the display shows that one now, and this is another buffer (swblit.direct): copy
+it first. A frame of the world is drawn all over, and does without
+==============
+*/
+void R_KeepPicture( void )
+{
+	if( !vid.stale )
+		return;
+
+	vid.stale = false;
+	memcpy( vid.buffer, vid.last, vid.width * vid.height * sizeof( pixel_t ));
+}
+
 void R_BlitScreen( void )
 {
+	R_KeepPicture(); // (nothing was drawn)
+
 	byte *buffer = swblit.pLockBuffer();
 
 	if( !buffer || gpGlobals->width != vid.width || gpGlobals->height != vid.height )
@@ -480,6 +501,18 @@ void R_BlitScreen( void )
 	}
 
 	swblit.pUnlockBuffer();
+
+	if( swblit.direct )
+	{
+		pixel_t *next = swblit.pLockBuffer();
+
+		if( next != vid.buffer )
+		{
+			vid.last = vid.buffer;
+			vid.buffer = next;
+			vid.stale = true;
+		}
+	}
 }
 
 /*
@@ -529,6 +562,8 @@ static rgbdata_t *R_SmallShot( int width, int height )
 
 qboolean GAME_EXPORT VID_ScreenShot( const char *filename, int shot_type )
 {
+	R_KeepPicture();
+
 	if( shot_type == VID_MINISHOT && vid.height >= 200 )
 	{
 		rgbdata_t *shot = R_SmallShot( Q_rint( 200 * ((double)vid.width / vid.height )), 200 );

@@ -89,7 +89,11 @@ Then: Opposing Force and Blue Shift.
   whole number of times larger: both Pis' HVS can, with a "Nearest Neighbor" filter
   that gives square pixels. The stats panel is a plane of its own then. Anything the
   driver refuses (it is asked first) goes to the CPU's scaler, as before.
-  `RHL_HW_SCALE=0` turns it off.
+  `RHL_HW_SCALE=0` turns it off. With it, frames are drawn straight into the memory
+  the chip reads (`rv_frame`: cached, from the kernel's dma-buf heap, three buffers in
+  turn), and nothing is copied; `RHL_NO_COPY=0` turns that off. The renderer copies
+  the last picture first when something counts on it (`R_KeepPicture`): on a PC,
+  `RHL_FAKE_POISON=1` shows in magenta whatever forgot to.
 * **Slow frames explain themselves** (`platform/rpi/slow_rpi.c`): with
   `RHL_SLOW_LOG=1`, `valve/slow-frames.txt` on the card says what each frame over
   16.7 ms was spent on, and the averages of each map. It is written 5 s into the game,

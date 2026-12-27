@@ -14,6 +14,10 @@
  * vertical blank, like a real panel with vsync, and RHL_FAKE_STATS=1
  * prints frames per second and how many presented frames were exact
  * repeats of the previous one.
+ *
+ * rv_frame hands out three buffers in turn, as the Pi's display does.
+ * RHL_FAKE_POISON=1 fills each with magenta before it is drawn in, so that
+ * nobody gets away with counting on what was there.
  */
 #include "video.h"
 
@@ -40,6 +44,8 @@ static struct {
     int true_colour;
     const uint32_t *ov;
     int ow, oh;
+    uint32_t *direct[3];
+    int back, poison;
 } P;
 
 static void show_frame(const uint8_t *src, const uint32_t pal[256],
@@ -143,6 +149,36 @@ static void wait_vblank(void)
     P.next_vblank_ns += period;
 }
 
+uint32_t *rv_frame(void)
+{
+    const char *e = getenv("RHL_NO_COPY");
+
+    if (!P.true_colour || P.buffered || (e && *e && atoi(e) == 0))
+        return NULL;
+    for (int i = 0; i < 3; i++)
+        if (!P.direct[i] && !(P.direct[i] = calloc((size_t)P.sc.src_w * P.sc.src_h, 4)))
+            return NULL;
+    P.poison = (e = getenv("RHL_FAKE_POISON")) && atoi(e);
+    return P.direct[P.back];
+}
+
+static void free_direct(void)
+{
+    for (int i = 0; i < 3; i++) {
+        free(P.direct[i]);
+        P.direct[i] = NULL;
+    }
+    P.back = 0;
+}
+
+static void next_direct(void)
+{
+    P.back = (P.back + 1) % 3;
+    if (P.poison)
+        for (int i = 0; i < P.sc.src_w * P.sc.src_h; i++)
+            P.direct[P.back][i] = 0xffff00ffu;
+}
+
 void rv_wait_ready(void)
 {
     if (P.buffered)
@@ -192,6 +228,8 @@ void rv_present(const void *src)
     P.waited = 0;
     blit(src, P.pal);
     output_frame();
+    if (src && src == P.direct[P.back])
+        next_direct();
 }
 
 /* Buffered: one frame, on the presenter thread. */
@@ -241,6 +279,7 @@ void rv_shutdown(void)
 {
     pq_stop();
     P.buffered = 0;
+    free_direct();
     rs_free(&P.sc);
     free(P.fb);
     free(P.prev);
@@ -287,6 +326,7 @@ int rv_resize(int src_w, int src_h, int fit)
     int buffered = P.buffered, bands = P.sc.bands;
     pq_stop();
     P.buffered = 0;
+    free_direct();
     rs_free(&P.sc);
     P.sc = n;
     P.fit = f;

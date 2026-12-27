@@ -261,6 +261,7 @@ static void R_RenderTriangle2D( finalvert_t *fv1, finalvert_t *fv2, finalvert_t 
 	RI.aliasvrect.height = RI.aliasvrectbottom = vid.height;
 
 	// set by the 3D view, which may not have been drawn yet
+	R_KeepPicture();
 	d_viewbuffer = (void *)vid.buffer;
 	r_screenwidth = vid.rowbytes;
 

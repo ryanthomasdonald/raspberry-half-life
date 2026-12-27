@@ -86,6 +86,7 @@ static void R_DrawStretchPicImplementation( int x, int y, int w, int h, int s1, 
 	else
 		buffer = pic->pixels[0];
 
+	R_KeepPicture();
 
 	for( int v = 0; v < height; v++ )
 	{
@@ -183,6 +184,8 @@ void Draw_Fill( int x, int y, int w, int h )
 
 	if( w <= 0 || h <= 0 || ( alpha == 0 && vid.rendermode != kRenderScreenFadeModulate ))
 		return;
+
+	R_KeepPicture();
 
 	for( int v = 0; v < h; v++ )
 	{

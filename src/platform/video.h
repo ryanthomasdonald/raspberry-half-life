@@ -39,11 +39,13 @@ typedef struct {
     int vsync;
     char monitor[16];          /* its name, from its EDID ("" unknown) */
     int hardware;              /* the display chip does the scaling */
+    int no_copy;               /* and frames are drawn where it reads them (rv_frame) */
 } rv_info;
 
 /* Fills in defaults, then applies the environment overrides
  * RHL_ROTATE=0|90|180|270, RHL_FIT=aspect|square, RHL_VSYNC=0|1,
  * RHL_HW_SCALE=0|1 (the display chip enlarges the picture when it can),
+ * RHL_NO_COPY=0|1 (rv_frame),
  * RHL_DRM_DEVICE=/dev/dri/cardN. */
 void rv_default_config(rv_config *cfg, int src_w, int src_h);
 
@@ -51,6 +53,11 @@ int  rv_init(const rv_config *cfg);
 void rv_get_info(rv_info *info);
 void rv_set_palette(const uint8_t rgb[768]); /* 256 x (r,g,b) */
 void rv_present(const void *src);            /* src_w * src_h pixels */
+/* Memory the display can show as it is, for the next frame to be drawn in: rv_present
+ * then has nothing to copy. Another one after each rv_present (what was drawn last
+ * is in the one before), until rv_resize or rv_shutdown. True colour, no padding
+ * between the lines. NULL if there is none: use your own. */
+uint32_t *rv_frame(void);
 /* A true-colour frame whatever the configuration (the loader). */
 void rv_present32(const uint32_t *src);
 /* Block until the last presented frame is on screen (with vsync: the next

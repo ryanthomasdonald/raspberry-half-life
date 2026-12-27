@@ -55,7 +55,7 @@ static struct
 	qboolean up;
 	rv_info  info;
 	int      width, height;
-	uint32_t *frame;
+	uint32_t *own;
 	int      vsync;
 	int      shown; // frames so far
 	int      failed; // writes to the card, as the panel says
@@ -95,7 +95,7 @@ static void VID_StatsLines( void )
 	LINE( "GAME", white, "%dX%d", vid_rpi.width, vid_rpi.height );
 	LINE( "FIT", white, "%s", i->img_w == vid_rpi.width && i->img_h == vid_rpi.height ? "1:1 NATIVE" : i->filtered ? "BLENDED" : "INTEGER" );
 	LINE( "IMAGE", white, "%dX%d AT %d,%d", i->img_w, i->img_h, i->off_x, i->off_y );
-	LINE( "PRESENT", white, "%s, %s", i->hardware ? "HARDWARE" : t.buffered ? "BUFFERED" : "DIRECT", i->vsync ? "VSYNC" : "NO VSYNC" );
+	LINE( "PRESENT", white, "%s, %s", i->no_copy ? "HARDWARE, NO COPY" : i->hardware ? "HARDWARE" : t.buffered ? "BUFFERED" : "DIRECT", i->vsync ? "VSYNC" : "NO VSYNC" );
 #undef LINE
 	rst_set_video( l, n );
 }
@@ -161,8 +161,8 @@ void R_Free_Video( void )
 		vid_rpi.up = false;
 	}
 
-	free( vid_rpi.frame );
-	vid_rpi.frame = NULL;
+	free( vid_rpi.own );
+	vid_rpi.own = NULL;
 
 	if( ref.dllFuncs.GL_ClearExtensions )
 		ref.dllFuncs.GL_ClearExtensions();
@@ -239,13 +239,14 @@ qboolean SW_CreateBuffer( int width, int height, uint *stride, uint *bpp, uint *
 	if(( width != vid_rpi.width || height != vid_rpi.height ) && rv_resize( width, height, -1 ) < 0 )
 		return false;
 
-	free( vid_rpi.frame );
-	vid_rpi.frame = calloc( width * height, sizeof( *vid_rpi.frame ));
-	if( !vid_rpi.frame )
+	free( vid_rpi.own );
+	vid_rpi.own = NULL;
+	if( !rv_frame( ) && !( vid_rpi.own = calloc( width * height, sizeof( *vid_rpi.own ))))
 		return false;
 
 	vid_rpi.width = width;
 	vid_rpi.height = height;
+	rv_get_info( &vid_rpi.info );
 
 	*stride = width;
 	*bpp = 4;
@@ -260,9 +261,11 @@ qboolean SW_CreateBuffer( int width, int height, uint *stride, uint *bpp, uint *
 	return true;
 }
 
+// where to draw the next frame: the display's own memory, a different part of it each
+// time (rv_frame), or else a buffer of ours
 void *SW_LockBuffer( void )
 {
-	return vid_rpi.frame;
+	return vid_rpi.own ? vid_rpi.own : rv_frame();
 }
 
 void SW_UnlockBuffer( void )
@@ -289,7 +292,7 @@ void SW_UnlockBuffer( void )
 		rst_loading();
 
 	RPi_Enter( RP_SCALING );
-	rv_present( vid_rpi.frame );
+	rv_present( SW_LockBuffer( ));
 	RPi_Leave();
 	rst_frame();
 	vid_rpi.shown++;

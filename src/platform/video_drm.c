@@ -20,11 +20,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <drm_fourcc.h>
+#include <linux/dma-buf.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
@@ -74,9 +76,17 @@ static struct {
     int fails;
 } H;
 
+#define DIRECT_BUFS 3
+static struct {                 /* rv_frame */
+    int on, tried, back;
+    dumb_buf buf[DIRECT_BUFS];
+    int dmabuf[DIRECT_BUFS];
+} D;
+
 static void hw_setup(void);
 static void hw_stop(void);
 static int hw_present(const uint32_t *src);
+static void direct_free(void);
 
 static void show_frame(const uint8_t *src, const uint32_t pal[256],
                        const uint32_t *ov, int ow, int oh);
@@ -424,6 +434,7 @@ void rv_get_info(rv_info *info)
     info->modes = V.modes;
     info->vsync = V.vsync;
     info->hardware = H.on;
+    info->no_copy = H.on && D.on;
     snprintf(info->monitor, sizeof(info->monitor), "%s", V.monitor);
 }
 
@@ -762,12 +773,147 @@ static void hw_panel(void)
     H.panel_pending = 1;
 }
 
+/* ---------------------------------------------------------- without a copy */
+
+/*
+ * "Dumb" buffers are not cached: writing to them is fine, but what is drawn over
+ * (glass, smoke, the HUD) has to be read first, and that is very slow. So a frame is
+ * drawn in ordinary memory, and copied: on a Pi 4 that took 1.6 ms of every frame at
+ * 960x600. The kernel's "dma-buf heap" has memory that is cached, and in one piece,
+ * as the display chip wants it. What is left to do is to write out what is still in
+ * the caches (DMA_BUF_IOCTL_SYNC) before the chip reads it.
+ *
+ * Three of them: one on screen, one waiting for the next vertical blank, and one to
+ * draw in.
+ */
+struct heap_alloc { uint64_t len; uint32_t fd, fd_flags; uint64_t heap_flags; };
+#define HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct heap_alloc) /* linux/dma-heap.h: newer than the toolchain */
+
+static int direct_sync(int i, uint64_t when)
+{
+    struct dma_buf_sync s = { .flags = when | DMA_BUF_SYNC_WRITE };
+    int r;
+
+    do
+        r = ioctl(D.dmabuf[i], DMA_BUF_IOCTL_SYNC, &s);
+    while (r < 0 && (errno == EINTR || errno == EAGAIN));
+    return r;
+}
+
+static void direct_free(void)
+{
+    for (int i = 0; i < DIRECT_BUFS; i++) {
+        dumb_buf *b = &D.buf[i];
+
+        if (b->fb_id)
+            drmModeRmFB(V.fd, b->fb_id);
+        if (b->map)
+            munmap(b->map, b->size);
+        if (b->handle) {
+            struct drm_gem_close c = { .handle = b->handle };
+            drmIoctl(V.fd, DRM_IOCTL_GEM_CLOSE, &c);
+        }
+        if (D.tried && D.dmabuf[i] >= 0)
+            close(D.dmabuf[i]);
+    }
+    memset(&D, 0, sizeof(D));
+}
+
+static int direct_open_heap(void)
+{
+    static const char *const names[] = { "linux,cma", "default_cma_region", "reserved" };
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/dma_heap/%s", names[i]);
+        int fd = open(path, O_RDWR | O_CLOEXEC);
+        if (fd >= 0)
+            return fd;
+    }
+    return -1;
+}
+
+static const char *direct_create(int heap, int i)
+{
+    dumb_buf *b = &D.buf[i];
+    const int w = V.sc.src_w, h = V.sc.src_h;
+    struct heap_alloc a = { .fd_flags = O_RDWR | O_CLOEXEC };
+
+    b->pitch = (uint32_t)w * 4;
+    b->size = ((uint64_t)b->pitch * h + 4095) & ~4095ull;
+    a.len = b->size;
+    if (ioctl(heap, HEAP_IOCTL_ALLOC, &a) < 0)
+        return "no memory for it";
+    D.dmabuf[i] = (int)a.fd;
+    b->map = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, D.dmabuf[i], 0);
+    if (b->map == MAP_FAILED) {
+        b->map = NULL;
+        return "its memory can't be mapped";
+    }
+    if (drmPrimeFDToHandle(V.fd, D.dmabuf[i], &b->handle) < 0)
+        return "the display won't take its memory";
+    uint32_t handles[4] = { b->handle }, pitches[4] = { b->pitch }, offsets[4] = { 0 };
+    if (drmModeAddFB2(V.fd, w, h, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &b->fb_id, 0) < 0)
+        return "the display won't show its memory";
+    if (direct_sync(i, DMA_BUF_SYNC_START) < 0)
+        return "its caches can't be written out";
+    memset(b->map, 0, b->size);
+    return NULL;
+}
+
+static void direct_setup(void)
+{
+    const char *e = getenv("RHL_NO_COPY"), *why = NULL;
+
+    D.tried = 1;
+    for (int i = 0; i < DIRECT_BUFS; i++)
+        D.dmabuf[i] = -1;
+    if (e && *e && atoi(e) == 0)
+        return;
+
+    int heap = direct_open_heap();
+    if (heap < 0)
+        why = "no dma-buf heap";
+    for (int i = 0; i < DIRECT_BUFS && !why; i++)
+        why = direct_create(heap, i);
+    if (heap >= 0)
+        close(heap);
+    if (!why) {
+        int r = hw_commit(D.buf[0].fb_id, DRM_MODE_ATOMIC_TEST_ONLY);
+        if (r < 0)
+            why = strerror(-r);
+    }
+    if (why) {
+        printf("video: frames are copied to the display (%s)\n", why);
+        direct_free();
+        D.tried = 1;
+        for (int i = 0; i < DIRECT_BUFS; i++)
+            D.dmabuf[i] = -1;
+        return;
+    }
+    D.on = 1;
+    printf("video: frames are drawn straight into the display's memory\n");
+}
+
+uint32_t *rv_frame(void)
+{
+    if (V.fd < 0 || !V.true_colour)
+        return NULL;
+    if (!D.tried && H.on)
+        direct_setup();
+    return D.on ? D.buf[D.back].map : NULL;
+}
+
 /* A frame: 0, or -1 if it couldn't be shown this way. */
 static int hw_present(const uint32_t *src)
 {
-    dumb_buf *b = &H.buf[H.back];
+    const int direct = D.on && src == D.buf[D.back].map;
+    dumb_buf *b = direct ? &D.buf[D.back] : &H.buf[H.back];
 
-    rs_copy32(&V.sc, b->map, b->pitch, src, V.sc.src_w, V.sc.src_h);
+    if (direct)
+        direct_sync(D.back, DMA_BUF_SYNC_END);
+    else
+        rs_copy32(&V.sc, b->map, b->pitch, src, V.sc.src_w, V.sc.src_h);
     hw_panel();
     int e = hw_commit(b->fb_id, DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT);
     if (e < 0) {
@@ -781,7 +927,11 @@ static int hw_present(const uint32_t *src)
     H.fails = 0;
     H.panel_pending = 0;
     V.flip_pending = 1;
-    H.back ^= 1;
+    if (direct) {               /* (the frame before is still on screen) */
+        D.back = (D.back + 1) % DIRECT_BUFS;
+        direct_sync(D.back, DMA_BUF_SYNC_START);
+    } else
+        H.back ^= 1;
     return 0;
 }
 
@@ -874,6 +1024,7 @@ void rv_shutdown(void)
     V.buffered = 0;
     wait_flip();
     hw_stop();
+    direct_free();
     if (V.saved_crtc) {
         drmModeSetCrtc(V.fd, V.saved_crtc->crtc_id, V.saved_crtc->buffer_id,
                        V.saved_crtc->x, V.saved_crtc->y, &V.conn_id, 1,
@@ -901,6 +1052,7 @@ int rv_resize(int src_w, int src_h, int fit)
     V.buffered = 0;
     wait_flip();
     hw_stop();
+    direct_free();
     rs_free(&V.sc);
     V.sc = n;
     V.fit = f;

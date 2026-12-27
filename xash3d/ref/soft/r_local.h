@@ -94,6 +94,8 @@ typedef struct vrect_s
 typedef struct
 {
 	pixel_t      *buffer;                           // the frame: the platform's own, if it can be drawn into
+	const pixel_t *last;                            // the frame before
+	qboolean     stale;                             // buffer isn't that one, and wasn't drawn in yet: R_KeepPicture
 	pixel_t      color;
 	uint         tint[3];                           // triangles: the last vertex's colour at full brightness (0..256)
 	qboolean     is2d;
@@ -1039,6 +1041,7 @@ void R_DrawBrushModel( cl_entity_t *pent );
 //
 void R_InitCaches( void );
 void R_BlitScreen( void );
+void R_KeepPicture( void );
 qboolean R_InitBlit( qboolean gl );
 qboolean R_SetDisplayTransform( ref_screen_rotation_t rotate, int offset_x, int offset_y, float unused1_default_at_1, float unused2_default_at_1 );
 

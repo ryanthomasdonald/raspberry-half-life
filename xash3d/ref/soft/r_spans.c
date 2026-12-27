@@ -37,6 +37,9 @@ reuse one waits first (R_FinishSpans; GL_DeleteTexture and others flush it all).
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <unistd.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #include "r_local.h"
 
 #define MAX_THREADS  4
@@ -94,7 +97,8 @@ typedef struct
 	int        count[MAX_STRIPS];
 
 	// the sky, set up by the flush
-	const image_t *sky[SKYBOX_MAX_SIDES];
+	spancmd_t  sky[SKYBOX_MAX_SIDES];
+	vec3_t     skyorigin, skystepu, skystepv; // the view ray of the pixel 0, 0, and to the next ones
 
 	atomic_int nextjob, jobsdone; // surface to light
 	atomic_int next;              // strip to draw
@@ -133,8 +137,9 @@ static struct
 ==============
 R_SpanStyle
 
-One line of one surface: its texture, and its depth. The perspective is right every
-8 pixels, and straight between them
+One line of one surface: its texture, and for the see-through ones its depth (the
+others': R_SpanDepth). The perspective is right every 8 pixels, and straight between
+them
 ==============
 */
 static inline __attribute__(( always_inline )) void R_SpanPixel( pixel_t *pdest, short *pz, int izi, pixel_t texel, const span_style_t style, uint alpha )
@@ -154,6 +159,18 @@ static inline __attribute__(( always_inline )) void R_SpanPixel( pixel_t *pdest,
 			*pdest = BLEND_ADD( texel, *pdest );
 		else *pdest = BLEND_ALPHA( alpha, texel, *pdest );
 	}
+}
+
+static void R_SpanDepth( const spancmd_t *c, const spanitem_t *span )
+{
+	short       *pz = d_pzbuffer + d_zwidth * span->v + span->u;
+	const float zi = c->ziorigin + (float)span->v * c->zistepv + (float)span->u * c->zistepu;
+	const int   izistep = (int)( c->zistepu * 0x8000 * 0x10000 );
+	const uint  izi = (int)( zi * 0x8000 * 0x10000 );
+	const int   count = span->count;
+
+	for( int i = 0; i < count; i++ )
+		pz[i] = (int)( izi + (uint)i * izistep ) >> 16;
 }
 
 static const int filter[2][2][2] = { { { 16384, 0 }, { 49152, 32768 } }, { { 32768, 49152 }, { 0, 16384 } } };
@@ -180,12 +197,6 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 	// depth: 1/z is linear along the line
 	const int izistep = (int)( c->zistepu * 0x8000 * 0x10000 );
 	uint      izi = (int)( zi * 0x8000 * 0x10000 );
-
-	if( style == SPAN_SOLID || style == SPAN_FILTERED || style == SPAN_TURB )
-	{
-		for( int i = 0; i < count; i++ )
-			pz[i] = (int)( izi + (uint)i * izistep ) >> 16;
-	}
 
 	float z = (float)0x10000 / zi; // prescale to 16.16 fixed-point
 	int   s = (int)( sdivz * z ) + sadjust;
@@ -267,6 +278,124 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 	}
 }
 
+#ifdef __ARM_NEON
+/*
+==============
+R_SolidSpan
+
+R_SpanStyle( SPAN_SOLID ) for the Pi, the same to the bit: it works out where the
+texels are for eight pixels at once. Most of the drawing is this: walls and sky
+==============
+*/
+static void R_SolidSpan( const spancmd_t *c, const spanitem_t *span )
+{
+	// a / d as C does it: a * inverse[d][0] >> inverse[d][1], and one more if a < 0
+	static const int inverse[8][2] = { { 0, 0 }, { 1, 0 }, { 1, -1 }, { 1431655766, -32 }, { 1, -2 },
+		{ 1717986919, -33 }, { 1431655766, -33 }, { 1227133514, -33 } };
+	static const int32x4_t iota = { 0, 1, 2, 3 };
+	pixel_t           *pdest = d_viewbuffer + r_screenwidth * span->v + span->u;
+	const pixel_t     *texture = c->texture;
+	const uint16x4_t  width = vdup_n_u16( c->width );
+	const int32x2_t   adjust = { c->sadjust, c->tadjust }, most = { c->smax, c->tmax }, least = vdup_n_s32( 8 );
+	const float32x2_t step = { c->sdivzstepu, c->tdivzstepu }, step8 = vmul_n_f32( step, 8 );
+	const float       zi8 = c->zistepu * 8, du = (float)span->u, dv = (float)span->v;
+	int               count = span->count;
+
+	float32x2_t stdivz = { c->sdivzorigin + dv * c->sdivzstepv + du * c->sdivzstepu,
+		c->tdivzorigin + dv * c->tdivzstepv + du * c->tdivzstepu };
+	float       zi = c->ziorigin + dv * c->zistepv + du * c->zistepu;
+
+	int32x2_t st = vadd_s32( vcvt_s32_f32( vmul_n_f32( stdivz, (float)0x10000 / zi )), adjust );
+	st = vmax_s32( vmin_s32( st, most ), vdup_n_s32( 0 ));
+
+// the texels' places, in pairs: x0 has those of the first two pixels
+#define SPAN_PLACES( ststep ) \
+	const int32x4_t s0 = vmlaq_lane_s32( vdupq_lane_s32( st, 0 ), iota, ststep, 0 ); \
+	const int32x4_t t0 = vmlaq_lane_s32( vdupq_lane_s32( st, 1 ), iota, ststep, 1 ); \
+	const int32x2_t ststep4 = vshl_n_s32( ststep, 2 ); \
+	const int32x4_t s1 = vaddq_s32( s0, vdupq_lane_s32( ststep4, 0 )); \
+	const int32x4_t t1 = vaddq_s32( t0, vdupq_lane_s32( ststep4, 1 )); \
+	const uint16x8_t si = vuzp2q_u16( vreinterpretq_u16_s32( s0 ), vreinterpretq_u16_s32( s1 )); \
+	const uint16x8_t ti = vuzp2q_u16( vreinterpretq_u16_s32( t0 ), vreinterpretq_u16_s32( t1 )); \
+	const uint64x2_t lo = vreinterpretq_u64_u32( vmlal_u16( vmovl_u16( vget_low_u16( si )), vget_low_u16( ti ), width )); \
+	const uint64x2_t hi = vreinterpretq_u64_u32( vmlal_u16( vmovl_u16( vget_high_u16( si )), vget_high_u16( ti ), width ))
+#define SPAN_PAIR( i, x ) pdest[i] = texture[(uint32_t)( x )]; pdest[i + 1] = texture[( x ) >> 32]
+
+	for( ; count > 8; count -= 8, pdest += 8 )
+	{
+		stdivz = vadd_f32( stdivz, step8 );
+		zi += zi8;
+
+		int32x2_t next = vadd_s32( vcvt_s32_f32( vmul_n_f32( stdivz, (float)0x10000 / zi )), adjust );
+		next = vmax_s32( vmin_s32( next, most ), least );
+
+		const int32x2_t ststep = vshr_n_s32( vsub_s32( next, st ), 3 );
+		SPAN_PLACES( ststep );
+		st = vadd_s32( st, vshl_n_s32( ststep, 3 ));
+
+		const uint64_t x0 = vgetq_lane_u64( lo, 0 ), x1 = vgetq_lane_u64( lo, 1 );
+		const uint64_t x2 = vgetq_lane_u64( hi, 0 ), x3 = vgetq_lane_u64( hi, 1 );
+
+		// (all are read first: the compiler can write them in pairs, then)
+		const pixel_t p0 = texture[(uint32_t)x0], p1 = texture[x0 >> 32], p2 = texture[(uint32_t)x1], p3 = texture[x1 >> 32];
+		const pixel_t p4 = texture[(uint32_t)x2], p5 = texture[x2 >> 32], p6 = texture[(uint32_t)x3], p7 = texture[x3 >> 32];
+		pdest[0] = p0; pdest[1] = p1; pdest[2] = p2; pdest[3] = p3;
+		pdest[4] = p4; pdest[5] = p5; pdest[6] = p6; pdest[7] = p7;
+	}
+
+	// the last ones: up to the last pixel itself, so as not to step off the polygon
+	const float last = (float)( count - 1 );
+	stdivz = vadd_f32( stdivz, vmul_n_f32( step, last ));
+	zi += c->zistepu * last;
+
+	int32x2_t next = vadd_s32( vcvt_s32_f32( vmul_n_f32( stdivz, (float)0x10000 / zi )), adjust );
+	next = vmax_s32( vmin_s32( next, most ), least );
+
+	const int32x2_t way = vsub_s32( next, st );
+	const int32x2_t ststep = vsub_s32( vmovn_s64( vshlq_s64( vmull_n_s32( way, inverse[count - 1][0] ),
+		vdupq_n_s64( inverse[count - 1][1] ))), vshr_n_s32( way, 31 ));
+	SPAN_PLACES( ststep );
+
+	uint64_t x = vgetq_lane_u64( lo, 0 );
+	if( count >= 4 )
+	{
+		SPAN_PAIR( 0, x );
+		x = vgetq_lane_u64( lo, 1 );
+		SPAN_PAIR( 2, x );
+		x = vgetq_lane_u64( hi, 0 );
+		pdest += 4;
+		count -= 4;
+		if( count >= 2 )
+		{
+			SPAN_PAIR( 0, x );
+			x = vgetq_lane_u64( hi, 1 );
+			pdest += 2;
+			count -= 2;
+		}
+	}
+	else if( count >= 2 )
+	{
+		SPAN_PAIR( 0, x );
+		x = vgetq_lane_u64( lo, 1 );
+		pdest += 2;
+		count -= 2;
+	}
+	if( count == 2 )
+	{
+		SPAN_PAIR( 0, x );
+	}
+	else if( count == 1 )
+		pdest[0] = texture[(uint32_t)x];
+#undef SPAN_PAIR
+#undef SPAN_PLACES
+}
+#else
+static void R_SolidSpan( const spancmd_t *c, const spanitem_t *span )
+{
+	R_SpanStyle( c, span, SPAN_SOLID );
+}
+#endif
+
 static void R_DrawFlatSpan( const spancmd_t *c, const spanitem_t *span )
 {
 	pixel_t   *pdest = d_viewbuffer + r_screenwidth * span->v + span->u;
@@ -285,13 +414,13 @@ static void R_DrawSurfaceSpan( const spancmd_t *c, const spanitem_t *span )
 {
 	switch( c->style )
 	{
-	case SPAN_SOLID: R_SpanStyle( c, span, SPAN_SOLID ); break;
-	case SPAN_FILTERED: R_SpanStyle( c, span, SPAN_FILTERED ); break;
+	case SPAN_SOLID: R_SpanDepth( c, span ); R_SolidSpan( c, span ); break;
+	case SPAN_FILTERED: R_SpanDepth( c, span ); R_SpanStyle( c, span, SPAN_FILTERED ); break;
 	case SPAN_FLAT: R_DrawFlatSpan( c, span ); break;
 	case SPAN_ALPHA: R_SpanStyle( c, span, SPAN_ALPHA ); break;
 	case SPAN_BLEND: R_SpanStyle( c, span, SPAN_BLEND ); break;
 	case SPAN_ADD: R_SpanStyle( c, span, SPAN_ADD ); break;
-	case SPAN_TURB: R_SpanStyle( c, span, SPAN_TURB ); break;
+	case SPAN_TURB: R_SpanDepth( c, span ); R_SpanStyle( c, span, SPAN_TURB ); break;
 	case SPAN_TURB_BLEND: R_SpanStyle( c, span, SPAN_TURB_BLEND ); break;
 	case SPAN_SKY: break;
 	}
@@ -597,89 +726,114 @@ static void R_DrawTriangleLines( const tricmd_t *c, int first, int last )
 
 /*
 ==============
-R_DrawSkySpan
+R_SetupSky
 
-One line of sky: each pixel shows the point of the sky box its view ray hits. The
-rays along a line are evenly spaced, so as long as they hit the same side of the box,
-what they hit can be worked out every 16 pixels, and is straight between them
+The sky is a box around the eyes. Seen from inside, each of its sides is a textured
+wall like any other, so this works out where on the screen its texture goes
 ==============
 */
-static inline qboolean R_SkyPoint( const vec3_t dir, int axis, const image_t *tex, int *s, int *t )
+static float R_SkyComponent( const vec3_t v, int j ) // of vec_to_st
 {
-	float fs, ft;
+	return j < 0 ? -v[-j - 1] : v[j - 1];
+}
 
-	if( !R_SkyboxProject( dir, axis, &fs, &ft ))
-		return false;
+static void R_SetupSky( spanqueue_t *q )
+{
+	vec3_t origin, stepu, stepv;
 
-	fs = ( fs + 1.0f ) * 0.5f * tex->width;
-	ft = ( 1.0f - ( ft + 1.0f ) * 0.5f ) * tex->height; // the rows are top-down
-	*s = bound( 0.0f, fs, tex->width - 0.01f ) * 65536.0f;
-	*t = bound( 0.0f, ft, tex->height - 0.01f ) * 65536.0f;
-	return true;
+	// the view rays: sampled at the pixels' centers, not corners
+	VectorScale( RI.base_vright, xscaleinv, stepu );
+	VectorScale( RI.base_vup, -yscaleinv, stepv );
+	VectorMA( RI.base_vpn, 0.5f - xcenter, stepu, origin );
+	VectorMA( origin, 0.5f - ycenter, stepv, origin );
+	VectorCopy( origin, q->skyorigin );
+	VectorCopy( stepu, q->skystepu );
+	VectorCopy( stepv, q->skystepv );
+
+	for( int i = 0; i < SKYBOX_MAX_SIDES; i++ )
+	{
+		const int tex = tr.skyboxTextures[r_skyTexOrder[i]];
+		spancmd_t *c = &q->sky[i];
+
+		memset( c, 0, sizeof( *c ));
+		if( !tex )
+			continue;
+
+		const image_t *image = R_GetTexture( tex );
+		const float w = image->width * 0.5f, h = image->height * 0.5f;
+		const int *st = vec_to_st[i];
+
+		c->style = SPAN_SKY;
+		c->texture = image->pixels[0];
+		c->width = image->width;
+		c->height = image->height;
+		c->smax = ( c->width << 16 ) - 1;
+		c->tmax = ( c->height << 16 ) - 1;
+
+		// how far along the side's own axis: 1/z. The texture is -1 to 1, its rows are top-down
+#define SKY_AXIS( to, ray ) \
+		c->zi##to = R_SkyComponent( ray, st[2] ); \
+		c->sdivz##to = ( c->zi##to + R_SkyComponent( ray, st[0] )) * w; \
+		c->tdivz##to = ( c->zi##to - R_SkyComponent( ray, st[1] )) * h
+		SKY_AXIS( origin, origin );
+		SKY_AXIS( stepu, stepu );
+		SKY_AXIS( stepv, stepv );
+#undef SKY_AXIS
+	}
+}
+
+/*
+==============
+R_DrawSkySpan
+
+One line of sky. It is cut where it goes over an edge of the box: a line enters and
+leaves each side once at most, so if both ends are on one side, all of it is
+==============
+*/
+static inline int R_SkySide( const spanqueue_t *q, const vec3_t line, int u )
+{
+	vec3_t ray;
+
+	VectorMA( line, (float)u, q->skystepu, ray );
+	return R_SkyboxAxisFromDir( ray );
 }
 
 static void R_DrawSkySpan( const spanqueue_t *q, const spanitem_t *span )
 {
-	pixel_t *pdest = d_viewbuffer + r_screenwidth * span->v + span->u;
-	short   *pz = d_pzbuffer + d_zwidth * span->v + span->u;
-	int     count = span->count;
-	vec3_t  dir, step, end;
-
-	// sample at pixel centers, not corners
-	const float dy = ( ycenter - ( span->v + 0.5f )) * yscaleinv;
-	const float dx = (( span->u + 0.5f ) - xcenter ) * xscaleinv;
-
-	VectorCopy( RI.base_vpn, dir );
-	VectorMA( dir, dx, RI.base_vright, dir );
-	VectorMA( dir, dy, RI.base_vup, dir );
-	VectorScale( RI.base_vright, xscaleinv, step );
-
-	// farther than everything (as D_BackgroundSurf: -0.9)
-	const short far = (int)( -0.9f * 0x8000 * 0x10000 ) >> 16;
+	short       *pz = d_pzbuffer + d_zwidth * span->v + span->u;
+	const short far = (int)( -0.9f * 0x8000 * 0x10000 ) >> 16; // farther than everything (as D_BackgroundSurf)
+	const int   count = span->count;
+	spanitem_t  part = *span;
+	vec3_t      line;
 
 	for( int i = 0; i < count; i++ )
 		pz[i] = far;
 
-	while( count > 0 )
+	VectorMA( q->skyorigin, (float)span->v, q->skystepv, line );
+	for( int left = count; left > 0; left -= part.count, part.u += part.count )
 	{
-		const int n = Q_min( count, 16 );
-		const int axis = R_SkyboxAxisFromDir( dir );
-		const image_t *tex = q->sky[axis];
-		int s, t, s2, t2;
+		const int side = R_SkySide( q, line, part.u );
 
-		VectorMA( dir, (float)n, step, end );
-
-		if( R_SkyboxAxisFromDir( end ) == axis && R_SkyPoint( dir, axis, tex, &s, &t ) && R_SkyPoint( end, axis, tex, &s2, &t2 ))
+		part.count = left;
+		if( R_SkySide( q, line, part.u + left - 1 ) != side )
 		{
-			const int sstep = ( s2 - s ) / n, tstep = ( t2 - t ) / n;
-			const pixel_t *texels = tex->pixels[0];
-			const int width = tex->width;
+			int in = 0, out = left - 1;
 
-			for( int i = 0; i < n; i++, s += sstep, t += tstep )
-				pdest[i] = texels[( s >> 16 ) + ( t >> 16 ) * width];
-		}
-		else // across an edge of the box
-		{
-			vec3_t ray;
-
-			VectorCopy( dir, ray );
-			for( int i = 0; i < n; i++ )
+			while( out - in > 1 )
 			{
-				const int side = R_SkyboxAxisFromDir( ray );
+				const int mid = ( in + out ) >> 1;
 
-				tex = q->sky[side];
-				pdest[i] = R_SkyPoint( ray, side, tex, &s, &t ) ? tex->pixels[0][( s >> 16 ) + ( t >> 16 ) * tex->width] : 0;
-				VectorAdd( ray, step, ray );
+				if( R_SkySide( q, line, part.u + mid ) == side )
+					in = mid;
+				else out = mid;
 			}
+			part.count = out;
 		}
-
-		VectorCopy( end, dir );
-		pdest += n;
-		count -= n;
+		if( q->sky[side].texture )
+			R_SolidSpan( &q->sky[side], &part );
 	}
 }
 
-// a queue's work, until there is no more
 static void R_DrawStrips( void *arg )
 {
 	spanqueue_t *q = arg;
@@ -855,8 +1009,7 @@ static void R_StartSpans( void )
 	for( int i = 0; i < q->numqueued; i++ )
 		q->sorted[at[q->queue[i].strip]++] = q->queue[i];
 
-	for( int i = 0; i < SKYBOX_MAX_SIDES; i++ )
-		q->sky[i] = tr.skyboxTextures[r_skyTexOrder[i]] ? R_GetTexture( tr.skyboxTextures[r_skyTexOrder[i]] ) : NULL;
+	R_SetupSky( q );
 
 	atomic_store( &q->next, 0 );
 	atomic_store( &q->nextjob, 0 );
