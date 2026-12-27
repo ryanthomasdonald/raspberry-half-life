@@ -66,6 +66,7 @@ static CVAR_DEFINE_AUTO( sw_waterwarp, "1", FCVAR_GLCONFIG, "nothing" );
 static CVAR_DEFINE_AUTO( sw_notransbrushes, "0", FCVAR_GLCONFIG, "do not apply transparency to water/glasses (faster)" );
 CVAR_DEFINE_AUTO( sw_noalphabrushes, "0", FCVAR_GLCONFIG, "do not draw brush holes (faster)" );
 CVAR_DEFINE_AUTO( r_traceglow, "0", FCVAR_GLCONFIG, "cull flares behind models" );
+CVAR_DEFINE_AUTO( sw_texbudget, "300", 0, "thousands of new texels a frame, before they are drawn half as sharp at first (0: never)" );
 CVAR_DEFINE_AUTO( sw_texfilt, "0", FCVAR_GLCONFIG, "texture dither" );
 static CVAR_DEFINE_AUTO( r_novis, "0", 0, "" );
 
@@ -1094,6 +1095,7 @@ void GAME_EXPORT R_RenderScene( void )
 
 	// begin a new frame
 	tr.framecount++;
+	r_newtexels = 0;
 	R_DiscardSpans(); // (left by an error)
 
 	if( tr.map_unload )
@@ -1369,6 +1371,7 @@ qboolean GAME_EXPORT R_Init( void )
 	gEngfuncs.Cvar_RegisterVariable( &sw_notransbrushes );
 	gEngfuncs.Cvar_RegisterVariable( &sw_noalphabrushes );
 	gEngfuncs.Cvar_RegisterVariable( &r_traceglow );
+	gEngfuncs.Cvar_RegisterVariable( &sw_texbudget );
 #ifndef DISABLE_TEXFILTER
 	gEngfuncs.Cvar_RegisterVariable( &sw_texfilt );
 #endif

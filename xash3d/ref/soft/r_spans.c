@@ -315,6 +315,7 @@ typedef uint32_t uint4 __attribute__(( vector_size( 16 )));
 typedef int32_t  int4 __attribute__(( vector_size( 16 )));
 typedef uint8_t  byte16 __attribute__(( vector_size( 16 )));
 typedef int16_t  short8 __attribute__(( vector_size( 16 )));
+typedef uint64_t long2 __attribute__(( vector_size( 16 )));
 
 static inline __attribute__(( always_inline )) uint4 R_Lit4( uint4 p, uint4 r, uint4 g, uint4 b )
 {
@@ -333,10 +334,11 @@ static inline __attribute__(( always_inline )) uint4 R_Blend4( uint4 alpha, uint
 	return PIXEL_OPAQUE | ( rb & 0xFF00FF ) | g;
 }
 
-static inline __attribute__(( always_inline )) void R_TrianglePixels4( pixel_t *pdest, short *pz, uint4 texel, uint4 l, uint4 zi, const tricmd_t *c, const triangle_style_t style )
+static inline __attribute__(( always_inline )) void R_TrianglePixels4( pixel_t *pdest, short *pz, uint4 texel, const uint4 light[3], uint4 zi, const tricmd_t *c, const triangle_style_t style )
 {
 	const short8 zero = { 0 };
-	short8 depth = { 0 }; // (four)
+	short8   depth = { 0 };
+	uint64_t four; // depths
 	uint4  was, now;
 	int4   draw = ( texel >> 24 ) != 0;
 
@@ -344,24 +346,32 @@ static inline __attribute__(( always_inline )) void R_TrianglePixels4( pixel_t *
 	if( style != TRI_GLOW )
 	{
 		// each to the upper half of 32 bits, as zi has it
-		memcpy( &depth, pz, sizeof( *pz ) * 4 );
+		// (as one number: put into a vector by way of memory, they stall a Pi 4)
+		memcpy( &four, pz, sizeof( four ));
+		depth = (short8)(long2){ four, 0 };
 		draw &= (int4)( zi & 0xFFFF0000 ) >= (int4)__builtin_shuffle( zero, depth, (short8){ 0, 8, 1, 9, 2, 10, 3, 11 } );
 	}
 
 	if( style == TRI_ADDITIVE || style == TRI_GLOW || style == TRI_TEXTURE_ADDITIVE )
 	{
+		byte16 lit;
+
 		if( style == TRI_TEXTURE_ADDITIVE )
-			l = l * (( texel >> 24 ) + 1 ) >> 8;
+		{
+			const uint4 l = light[0] * (( texel >> 24 ) + 1 ) >> 8; // (of no colour yet)
+
+			lit = (byte16)R_Lit4( texel, l * c->tint[0] >> 8, l * c->tint[1] >> 8, l * c->tint[2] >> 8 );
+		}
+		else lit = (byte16)R_Lit4( texel, light[0] >> 8, light[1] >> 8, light[2] >> 8 );
 
 		// a channel that would overflow is full
-		const byte16 light = (byte16)R_Lit4( texel, l * c->tint[0] >> 8, l * c->tint[1] >> 8, l * c->tint[2] >> 8 );
-		const byte16 sum = light + (byte16)was;
+		const byte16 sum = lit + (byte16)was;
 
-		now = (uint4)( sum | (byte16)( sum < light )) | PIXEL_OPAQUE;
+		now = (uint4)( sum | (byte16)( sum < lit )) | PIXEL_OPAQUE;
 	}
 	else
 	{
-		now = style == TRI_ENTITY_BLENDED ? texel : R_Lit4( texel, l * c->tint[0] >> 8, l * c->tint[1] >> 8, l * c->tint[2] >> 8 );
+		now = style == TRI_ENTITY_BLENDED ? texel : R_Lit4( texel, light[0] >> 8, light[1] >> 8, light[2] >> 8 );
 
 		if( style != TRI_FILL )
 		{
@@ -382,7 +392,8 @@ static inline __attribute__(( always_inline )) void R_TrianglePixels4( pixel_t *
 		const short8 z = __builtin_shuffle( (short8)zi, upper ), drawn = __builtin_shuffle( (short8)draw, upper );
 
 		depth = ( z & drawn ) | ( depth & ~drawn );
-		memcpy( pz, &depth, sizeof( *pz ) * 4 );
+		four = ((long2)depth )[0];
+		memcpy( pz, &four, sizeof( four ));
 	}
 }
 
@@ -393,6 +404,36 @@ R_DrawTriangleLines
 A triangle's lines from first to last (not included)
 ==============
 */
+// where a triangle's side crosses each line, without dividing again: what is left over
+// is carried from line to line
+typedef struct
+{
+	int u, ustep;
+	int rest, reststep, height; // -height < rest <= 0
+} triside_t;
+
+static inline void R_StartSide( triside_t *side, const tricmd_t *c, int a, int b, int v )
+{
+	const int height = c->v[b] - c->v[a], width = c->u[b] - c->u[a];
+
+	side->height = Q_max( height, 1 );
+	side->u = c->u[a] + R_CeilDiv(( v - c->v[a] ) * width, side->height );
+	side->rest = ( v - c->v[a] ) * width - ( side->u - c->u[a] ) * side->height;
+	side->ustep = R_CeilDiv( width, side->height );
+	side->reststep = width - side->ustep * side->height;
+}
+
+static inline void R_NextLine( triside_t *side )
+{
+	side->u += side->ustep;
+	side->rest += side->reststep;
+	if( side->rest <= -side->height )
+	{
+		side->rest += side->height;
+		side->u--;
+	}
+}
+
 static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricmd_t *c, int first, int last, const triangle_style_t style )
 {
 	const uint tintr = c->tint[0], tintg = c->tint[1], tintb = c->tint[2];
@@ -402,16 +443,26 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 
 	first = Q_max( first, c->v[0] );
 	last = Q_min( last, c->v[2] );
+	if( first >= last )
+		return;
 
-	for( int v = first; v < last; v++ )
+	triside_t whole, half;
+
+	R_StartSide( &whole, c, 0, 2, first );
+	if( first < c->v[1] )
+		R_StartSide( &half, c, 0, 1, first );
+	else R_StartSide( &half, c, 1, 2, first );
+
+	for( int v = first; v < last; v++, R_NextLine( &whole ), R_NextLine( &half ))
 	{
+		if( v == c->v[1] && v != first )
+			R_StartSide( &half, c, 1, 2, v );
+
 		// one side goes all the way down, the other has a corner. A pixel belongs to
 		// the triangle whose sides are at or left of it, and right of it: triangles
 		// that share a side share no pixel, and leave no gap
-#define SIDE( a, b ) ( c->u[a] + R_CeilDiv(( v - c->v[a] ) * ( c->u[b] - c->u[a] ), c->v[b] - c->v[a] ))
-		int left = SIDE( 0, 2 );
-		int right = v < c->v[1] ? SIDE( 0, 1 ) : SIDE( 1, 2 );
-#undef SIDE
+		int left = whole.u;
+		int right = half.u;
 
 		if( left > right )
 		{
@@ -444,20 +495,38 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 
 		int i = 0;
 
-		if( inside && count >= 4 )
+		// (up to three past its end are read, and written as they were. Not over the end of
+		// the line: the next may be another thread's)
+		if( inside && count >= 2 && left + (( count + 3 ) & ~3 ) <= r_screenwidth )
 		{
 			const uint sstep = c->sstepx, tstep = c->tstepx, lstep = c->lstepx, zstep = c->zstepx;
 			const pixel_t *skin = c->skin;
-			uint4 l4 = { light, light + lstep, light + lstep * 2, light + lstep * 3 };
-			uint4 zi4 = { zi, zi + zstep, zi + zstep * 2, zi + zstep * 3 };
+			const uint4 along = { 0, 1, 2, 3 };
+			uint4 zi4 = zi + zstep * along, light4[3], lightstep[3];
 
-			for( ; i + 4 <= count; i += 4, l4 += lstep * 4, zi4 += zstep * 4 )
+			for( int j = 0; j < 3; j++ )
 			{
-				uint4 texel;
+				const uint tint = style == TRI_TEXTURE_ADDITIVE ? 1 : c->tint[j];
 
-				for( int j = 0; j < 4; j++, s += sstep, t += tstep )
-					texel[j] = skin[( s >> 16 ) + ( t >> 16 ) * width];
-				R_TrianglePixels4( &pdest[i], &pz[i], texel, l4, zi4, c, style );
+				light4[j] = light * tint + lstep * tint * along;
+				lightstep[j] = lstep * tint * 4 + (uint4){ 0 };
+			}
+
+			for( ; i + 2 <= count; i += 4, light4[0] += lightstep[0], light4[1] += lightstep[1], light4[2] += lightstep[2], zi4 += zstep * 4 )
+			{
+				uint4 texel = { 0 }; // (nothing there: not drawn)
+
+				if( likely( i + 4 <= count ))
+				{
+					for( int j = 0; j < 4; j++, s += sstep, t += tstep )
+						texel[j] = skin[( s >> 16 ) + ( t >> 16 ) * width];
+				}
+				else
+				{
+					for( int j = 0; j < count - i; j++, s += sstep, t += tstep )
+						texel[j] = skin[( s >> 16 ) + ( t >> 16 ) * width];
+				}
+				R_TrianglePixels4( &pdest[i], &pz[i], texel, light4, zi4, c, style );
 			}
 			light += i * lstep;
 			zi += i * zstep;

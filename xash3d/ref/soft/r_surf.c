@@ -837,6 +837,8 @@ D_CacheSurface
 returns NULL for surfaces that can't be lit through blocklights
 ================
 */
+int r_newtexels; // drawn for the first time, in this frame
+
 surfcache_t *D_CacheSurface( msurface_t *surface, int miplevel )
 {
 	image_t *image = R_GetTexture( R_TextureAnimation( surface )->gl_texturenum );
@@ -870,20 +872,23 @@ surfcache_t *D_CacheSurface( msurface_t *surface, int miplevel )
 		}
 	}
 
-	// check for lightmap modification
+	// in a dynamic light: then it is drawn again in the next frame too, without it or
+	// with it elsewhere
+	const qboolean dlight = surface->dlightframe == tr.framecount && surface->dlightbits;
+	qboolean changed = dlight;
+
+	// a lamp that changed: that is once. (Upstream took it for a dynamic light, and drew
+	// everything it lights a second time, as well as in the light of an explosion past)
 	for( int maps = 0; maps < MAXLIGHTMAPS && surface->styles[maps] != 255; maps++ )
 	{
 		if( g_lightstylevalue[surface->styles[maps]] != surface->cached_light[maps] )
-		{
-			surface->dlightframe = tr.framecount;
-		}
+			changed = true;
 	}
 
-
-	if( cache && !cache->dlight && surface->dlightframe != tr.framecount && cache->image == image )
+	if( cache && !cache->dlight && !changed && cache->image == image )
 		return cache;
 
-	if( surface->dlightframe == tr.framecount )
+	if( changed )
 	{
 		// invalidate dlight cache
 		for( int i = 0; i < 4; i++ )
@@ -917,13 +922,14 @@ surfcache_t *D_CacheSurface( msurface_t *surface, int miplevel )
 	if( !cache ) // if a texture just animated, don't reallocate it
 	{
 		cache = D_SCAlloc( width, width * height * sizeof( pixel_t ));
+		r_newtexels += width * height;
 		CACHESPOT( surface )[miplevel] = cache;
 		cache->owner = &CACHESPOT( surface )[miplevel];
 		cache->mipscale = 1.0 / ( 1 << miplevel );
 	}
 	else R_FinishSpans( cache->batch ); // it is about to change (another light, another entity's texture)
 
-	cache->dlight = surface->dlightframe == tr.framecount;
+	cache->dlight = dlight;
 	cache->image = cache->builtimage = image;
 	cache->frame = tr.framecount;
 	cache->entity = RI.currententity;

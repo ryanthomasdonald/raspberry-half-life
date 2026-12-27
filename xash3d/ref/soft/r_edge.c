@@ -434,8 +434,17 @@ static void D_SolidSurf( surf_t *s )
 		miplevel = 1;
 	else
 		miplevel = D_MipLevelForScale( s->nearzi * scale_for_mip * D_MipAdjust( pface->texinfo ));
-	while( 1 << miplevel > gEngfuncs.Mod_SampleSizeForFace( pface ))
+	const int samplesize = gEngfuncs.Mod_SampleSizeForFace( pface );
+
+	while( 1 << miplevel > samplesize )
 		miplevel--;
+
+	// another place all of a sudden (a teleport): all of it at once takes too long. What
+	// is nearest comes first; the rest is half as sharp until the next frames. (Not what
+	// has been drawn before and is in another light now: that would flicker)
+	if( r_newtexels > sw_texbudget.value * 1000.0f && sw_texbudget.value > 0.0f && miplevel < MIPLEVELS - 1
+		&& 2 << miplevel <= samplesize && !CACHESPOT( pface )[miplevel] && !FBitSet( pface->flags, SURF_CONVEYOR ))
+		miplevel++;
 
 	// FIXME: make this passed in to D_CacheSurface
 	pcurrentcache = D_CacheSurface( pface, miplevel );

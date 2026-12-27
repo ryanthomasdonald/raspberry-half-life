@@ -14,7 +14,8 @@ headcrab in the tube, no more hitches at a line of speech. Update 6: autosaves c
 be noticed. The slow spot left is just after the resonance cascade (`c1a0e`, 150
 pieces of debris, lightning, a full-screen flash): 17 to 20 ms a frame, of which 10
 on the main thread and 3.7 scaling. Update 7: 60 FPS there (`c1a0e` averages 7.0 ms
-instead of 10.7), but for 20 ms frames at the first arrival on Xen (update 8).
+instead of 10.7), but for 20 ms frames at the first arrival on Xen. Update 9: one frame
+of 17.2 ms there (update 10).
 
 **The Pi 5 image** (`RHL_BOARD=pi5`) is Raspberry DOOM's, proven on hardware: the
 same kernel commit with bcm2712's configuration and 4K pages, code for the
@@ -155,10 +156,16 @@ Worth offering upstream.
   a vent was drawn right across the screen (`c1a1f`). It couldn't happen on a PC.
   `-ffp-contract=off` for the whole engine: a Pi now computes what a PC does.
 * **`__builtin_convertvector` from 16 to 32 bits** compiles to a move per number on
-  ARM (GCC 14): `__builtin_shuffle` with zeros is one instruction. `llvm-mca
+  ARM (GCC 14): `__builtin_shuffle` with zeros is one instruction. `memcpy` of half a
+  vector goes through the stack, written in two parts and read as one, which stalls:
+  read a 64-bit number instead (`llvm-mca` doesn't know: look for `[sp`). `llvm-mca
   -mcpu=cortex-a72` on the assembly tells what a loop costs on the Pi, without one.
 * **Flickering lights**: 200 to 300 surfaces to light again in one frame. Brush
   models are cut up by the world's walls: each piece asked for the same surface.
+  And each lamp that changed had its surfaces drawn twice: upstream took it for a
+  dynamic light, which has to be taken away again in the next frame.
+* **A new place all at once** (a teleport) is a million texels to light in one frame.
+  Over `sw_texbudget`, what was never drawn before is half as sharp for a frame or two.
 * **Two test runs must not share a game folder**: the level changes write the
   same `save/*.HL?` files.
 * **waf refuses a copied build folder** (it prints that it isn't configured, and
