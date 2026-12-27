@@ -120,6 +120,8 @@ Then: Opposing Force and Blue Shift.
   has, and without them left its answer as it was: whatever was on the stack. One
   made out of view stayed invisible, as the surface was repainted in the next frame
   or never. Across a surface's left edge they were stretched.
+* Loading a save from the map one is in, then shooting a wall that had marks: the game
+  froze (`R_ClearDecals`: walls kept their lists of marks, whose entries were reused).
 * Pictures drawn in normal mode kept their transparent parts, which OpenGL doesn't: the
   loading screen had holes where it is black.
 * The quit signal (SIGTERM) could land on a helper thread, which then hung quitting.

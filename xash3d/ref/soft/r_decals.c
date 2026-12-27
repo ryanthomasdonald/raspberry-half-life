@@ -54,12 +54,6 @@ static float g_DecalClipVerts2[MAX_DECALCLIPVERT][VERTEXSIZE];
 decal_t      gDecalPool[MAX_RENDER_DECALS];
 static int   gDecalCount;
 
-void R_ClearDecals( void )
-{
-	memset( gDecalPool, 0, sizeof( gDecalPool ));
-	gDecalCount = 0;
-}
-
 // decals are painted into the surface as it is kept for drawing: paint it again, the next
 // time it is seen (upstream asked for it in the next frame only. A mark made out of
 // sight, or on a surface just out of view, stayed invisible)
@@ -71,6 +65,36 @@ static void R_DecalRepaint( msurface_t *surf )
 		if( CACHESPOT( surf )[i] )
 			CACHESPOT( surf )[i]->image = NULL;
 	}
+}
+
+// a map begins: no decals at all. When it is the one that was there before (a save from
+// the same map), its surfaces are too, with their lists of decals: upstream only emptied
+// the pool, so those led to whatever its entries were used for next. A decal added to a
+// list it was in already came after itself, and whoever went along it never came back
+void R_ClearDecals( void )
+{
+	for( int i = 1; i <= gp_cl->nummodels; i++ )
+	{
+		model_t *mod = CL_ModelHandle( i );
+
+		// ("*1" and so on are parts of the world, and share its surfaces)
+		if( !mod || mod->type != mod_brush || !mod->surfaces || mod->name[0] == '*' )
+			continue;
+
+		for( int j = 0; j < mod->numsurfaces; j++ )
+		{
+			msurface_t *surf = &mod->surfaces[j];
+
+			if( surf->pdecals )
+			{
+				R_DecalRepaint( surf );
+				surf->pdecals = NULL;
+			}
+		}
+	}
+
+	memset( gDecalPool, 0, sizeof( gDecalPool ));
+	gDecalCount = 0;
 }
 
 // unlink pdecal from any surface it's attached to
