@@ -32,12 +32,18 @@ drawing. Where the main thread was says that it waits for its pixels: a strip of
 screen with its depth is 120 KB, the cache 32. And 2.3 ms of a slow frame of lightning
 went into looking up the light on pieces of debris. Update 16 looks that up every 50 ms
 (`R_KnownLight`), and tried overlapping triangles in tiles. They make no difference (7.3
-to 7.4 ns a pixel on a Pi 4, in each of three ways): it doesn't wait for the memory. It
-takes 100 cycles for 8 pixels, where llvm-mca says 41, because each round is one chain of
-100 instructions, and an A72 looks 128 ahead: it can't start on the next round. Update 17
-cuts the chain: first the texels, then the light (`R_FetchRow`, `R_ShineRow`), and for
-walls first the places, then the texels (`R_SolidSpanApart`). Old and new take turns, frame
-by frame, and `slow-frames.txt` has what a pixel takes of each.
+to 7.4 ns a pixel on a Pi 4, in each of three ways). Nor does it help to cut the long
+chain of instructions of eight pixels in two (update 17: walls 14.5 ns a pixel the old way,
+15.9 the new). A wall's pixel takes 22 cycles, five times what its instructions need: 16
+bytes of memory traffic (texture 4, picture 4 in and 4 out, depth 2 and 2) at 14.5 ns
+for each of four cores are 4.4 GB/s, about what a Pi 4 has. Update 18 (not yet tried on a
+Pi) halves that: the depth of the world is only worked out where something comes in front
+(`R_WorldDepth`), and lines that will be drawn all over aren't fetched first
+(`R_ClaimLine`). `slow-frames.txt` has it by the processor's own counters: cycles,
+instructions, and bytes of memory for each pixel, for both ways.
+
+A trap: copies of `build-arm` keep the path of the original, and never rebuild. Give
+`scripts/arm-run.sh` a new `RHL_ARM_BUILD` instead.
 
 **The Pi 5 image** (`RHL_BOARD=pi5`) is Raspberry DOOM's, proven on hardware: the
 same kernel commit with bcm2712's configuration and 4K pages, code for the
