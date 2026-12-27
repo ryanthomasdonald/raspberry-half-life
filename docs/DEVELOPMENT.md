@@ -9,8 +9,15 @@ they are, and the traps already found. The user-facing overview is in
 **It runs on a Pi 4** (test2, 2026-12-26): 60 FPS some of the time at 800x600,
 with one core drawing (RENDER 10.3 ms, SCALE 3.4 ms at the tram's round door).
 Update 3 draws on all four: 6.4 ms there, 3 to 5 ms in the first labs. Update 4
-is in full colour (to be measured). Then the Pi 5 (Raspberry DOOM's pi5 defconfig and
-board files), and Opposing Force and Blue Shift.
+is in full colour (to be measured).
+
+**The Pi 5 image** (`RHL_BOARD=pi5`) is Raspberry DOOM's, proven on hardware: the
+same kernel commit with bcm2712's configuration and 4K pages, code for the
+Cortex-A76, no GPU firmware on the card (it is in the Pi's EEPROM), sound over
+HDMI or USB. Not yet run on a Pi 5. An update folder names its board
+(`engine/board.txt`): the launcher ignores the other's.
+
+Then: Opposing Force and Blue Shift.
 
 ### On the first Pi boot, check
 
@@ -135,5 +142,5 @@ Worth offering upstream.
   biggest remaining cost).
 * Coloured lighting.
 * Sound: about 0.4% of samples clip in busy scenes; the mix has no headroom.
-* Pi 5 image. Opposing Force and Blue Shift (their game code is on other
+* Opposing Force and Blue Shift (their game code is on other
   branches of hlsdk-portable). A boot menu, as Raspberry DOOM's.

@@ -1,6 +1,6 @@
 # Raspberry Half-Life
 
-A single-purpose firmware image that turns a **Raspberry Pi 4** into a
+A single-purpose firmware image that turns a **Raspberry Pi 4 or 5** into a
 Half-Life machine. There is no desktop, no package manager and no
 general-purpose OS: the Pi boots a minimal [Buildroot](https://buildroot.org)
 Linux system whose only job is to run Half-Life fullscreen, **software
@@ -18,12 +18,13 @@ and [Raspberry Quake](https://github.com/ryanthomasdonald/raspberry-quake).
 > (800x600; measured before the renderer went from 16-bit to full colour). On a
 > PC build of the same code every campaign map loads and renders, and saves
 > (including ones made by Half-Life on a PC) load. The campaign is still to be
-> played through on a Pi.
+> played through on a Pi. The **Pi 5** has its own image, not yet run on one.
 
 ## Quick start
 
-You need a Raspberry Pi 4, a microSD card (4 GB or more), an HDMI monitor, a
-USB keyboard and mouse, headphones or speakers for the 3.5 mm jack, and
+You need a Raspberry Pi 4 or 5, a microSD card (4 GB or more), an HDMI monitor, a
+USB keyboard and mouse, headphones or speakers for the 3.5 mm jack
+(the Pi 5 has none: a monitor with speakers, or a USB sound card), and
 **your own Half-Life** (the 25th Anniversary edition from Steam is what this
 is tested with).
 
@@ -80,10 +81,11 @@ The first build downloads Buildroot, a prebuilt cross toolchain, the
 Raspberry Pi kernel (its whole history: about 6 GB) and the game code, then
 builds everything; later builds are incremental
 (`scripts/build.sh rhl-engine-rebuild all` after changing the engine). The
-result is `output-pi4/images/sdcard.img`.
+result is `output-pi4/images/sdcard.img`; with `RHL_BOARD=pi5` in front, the
+Pi 5's, in `output-pi5`.
 
 This is a **development image**: it has a root login (password `freeman`) on
-the serial console (GPIO 14/15, 115200 baud), over SSH (Ethernet, DHCP) and
+the serial console (GPIO 14/15, on the Pi 5 its UART connector; 115200 baud), over SSH (Ethernet, DHCP) and
 on the screen after the game quits. The log is `/tmp/rhl.log`.
 `RHL_RELEASE=1 scripts/build.sh` builds a release image with none of that.
 
