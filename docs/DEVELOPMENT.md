@@ -15,7 +15,15 @@ be noticed. The slow spot left is just after the resonance cascade (`c1a0e`, 150
 pieces of debris, lightning, a full-screen flash): 17 to 20 ms a frame, of which 10
 on the main thread and 3.7 scaling. Update 7: 60 FPS there (`c1a0e` averages 7.0 ms
 instead of 10.7), but for 20 ms frames at the first arrival on Xen. Update 9: one frame
-of 17.2 ms there (update 10).
+of 17.2 ms there (update 10). Update 11: the mouse no longer jumps when turning
+steadily. Update 12 at 960x600: 7.8 to 8.7 ms a frame, the cascade included; every slow
+frame but one autosave is a menu or a level loading.
+
+Update 13 (not yet tried on a Pi) is about everything that was left: walls and sky
+eight pixels at a time, frames drawn straight into the display's memory (the copy was
+1.6 ms of every frame), pictures of the HUD and the menu and screen tints four at a
+time, autosaves with a quarter less to do. The PC can't say what this gives: it has
+neither the Pi's loops nor its memory. `slow-frames.txt` from a Pi does.
 
 **The Pi 5 image** (`RHL_BOARD=pi5`) is Raspberry DOOM's, proven on hardware: the
 same kernel commit with bcm2712's configuration and 4K pages, code for the

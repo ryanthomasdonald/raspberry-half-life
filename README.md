@@ -14,12 +14,12 @@ hardware layer (`src/platform`) and its Buildroot foundations with its
 siblings, [Raspberry DOOM](https://github.com/ryanthomasdonald/raspberry-doom)
 and [Raspberry Quake](https://github.com/ryanthomasdonald/raspberry-quake).
 
-> **Status: it runs on a Raspberry Pi 4**, at 60 FPS in the opening chapters
-> (800x600; measured before the renderer went from 16-bit to full colour). On a
-> PC build of the same code every campaign map loads and renders, and saves
-> (including ones made by Half-Life on a PC) load. The campaign is still to be
-> played through on a Pi. The **Pi 5** has its own
-> image, which runs too.
+> **Status: it runs on a Raspberry Pi 4**, at 960x600 in full colour and a steady 60
+> FPS in the chapters tried so far, the resonance cascade included; what is left are
+> single slow frames, when it saves and loads. On a PC build of the same code every
+> campaign map loads and renders, and saves (including ones made by Half-Life on a
+> PC) load. The campaign is still to be played through on a Pi. The **Pi 5** has its
+> own image, which runs too.
 
 ## Quick start
 
@@ -54,9 +54,9 @@ modes**, and the picture is scaled to the screen, as large as fits.
 
 | Resolution | Shape | |
 |---|---|---|
-| 320x240 ... 1280x960 | 4:3 | **800x600** is the default: an exact 2x on 1920x1200 |
-| 640x360, 960x540, 1280x720 | 16:9 | 960x540 is an exact 2x on 1920x1080, filling it |
-| 640x400, 960x600, 1280x800 | 16:10 | 960x600 is an exact 2x on 1920x1200, filling it |
+| 320x240 ... 1280x960 | 4:3 | 800x600 is an exact 2x on 1920x1200, and the default on other screens |
+| 640x360, 960x540, 1280x720 | 16:9 | **960x540** is the default on 1920x1080: an exact 2x, filling it |
+| 640x400, 960x600, 1280x800 | 16:10 | **960x600** is the default on 1920x1200: an exact 2x, filling it |
 
 ## Settings: `rhl.env`
 
