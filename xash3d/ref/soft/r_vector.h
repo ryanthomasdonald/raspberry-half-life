@@ -23,6 +23,7 @@ typedef uint32_t uint4 __attribute__(( vector_size( 16 )));
 typedef int32_t  int4 __attribute__(( vector_size( 16 )));
 typedef uint8_t  byte16 __attribute__(( vector_size( 16 )));
 typedef int16_t  short8 __attribute__(( vector_size( 16 )));
+typedef uint16_t ushort8 __attribute__(( vector_size( 16 )));
 typedef uint64_t long2 __attribute__(( vector_size( 16 )));
 
 static inline __attribute__(( always_inline )) uint4 R_Lit4( uint4 p, uint4 r, uint4 g, uint4 b )
@@ -33,22 +34,44 @@ static inline __attribute__(( always_inline )) uint4 R_Lit4( uint4 p, uint4 r, u
 		| ((( p & 0xFF ) * b + 0x8000 ) >> 16 );
 }
 
-static inline __attribute__(( always_inline )) uint4 R_Blend4( uint4 alpha, uint4 src, uint4 dst )
+// Red and blue, or green and alpha, side by side in 16 bits each: nothing below is more
+// than 255 * 256 + 128
+static inline __attribute__(( always_inline )) ushort8 R_RedBlue( uint4 p ) { return (ushort8)( p & 0xFF00FF ); }
+static inline __attribute__(( always_inline )) ushort8 R_AlphaGreen( uint4 p ) { return (ushort8)( p >> 8 & 0xFF00FF ); }
+static inline __attribute__(( always_inline )) uint4 R_Pixels( ushort8 rb, ushort8 ag ) // both times 256
 {
-	const uint4 a = alpha + ( alpha >> 7 ), b = 256 - a;
-	const uint4 rb = (( src & 0xFF00FF ) * a + ( dst & 0xFF00FF ) * b + 0x800080 ) >> 8;
-	const uint4 g = (( src >> 8 & 0xFF ) * a + ( dst >> 8 & 0xFF ) * b + 0x80 ) & 0xFF00;
-
-	return PIXEL_OPAQUE | ( rb & 0xFF00FF ) | g;
+	return (uint4)( rb >> 8 ) | ( (uint4)ag & 0xFF00FF00 );
 }
 
-// c: the colour's red, green and blue, one more each
-static inline __attribute__(( always_inline )) uint4 R_Color4( uint4 p, const uint4 c[3] )
+static inline __attribute__(( always_inline )) uint4 R_Blend4( uint4 alpha, uint4 src, uint4 dst )
 {
-	return ( p & PIXEL_OPAQUE )
-		| ((( p >> 16 & 0xFF ) * c[0] ) << 8 & 0xFF0000 )
-		| ((( p >> 8 & 0xFF ) * c[1] ) & 0xFF00 )
-		| ((( p & 0xFF ) * c[2] ) >> 8 );
+	const uint4   whole = alpha + ( alpha >> 7 );
+	const ushort8 a = (ushort8)( whole | whole << 16 ), b = 256 - a;
+
+	return PIXEL_OPAQUE | R_Pixels( R_RedBlue( src ) * a + R_RedBlue( dst ) * b + 0x80, R_AlphaGreen( src ) * a + R_AlphaGreen( dst ) * b + 0x80 );
+}
+
+typedef struct { ushort8 rb, ag; } color8_t;
+
+static inline color8_t R_SetColor8( pixel_t color )
+{
+	const uint4 rb = (uint4){ 0 } + ( color & 0xFF00FF ) + 0x10001, g = (uint4){ 0 } + ( color >> 8 & 0xFF ) + 1;
+
+	return (color8_t){ (ushort8)rb, (ushort8)( g | 0x1000000 ) };
+}
+
+static inline __attribute__(( always_inline )) uint4 R_Color4( uint4 p, const color8_t c )
+{
+	return R_Pixels( R_RedBlue( p ) * c.rb, R_AlphaGreen( p ) * c.ag );
+}
+
+// times alpha / 255, rounded (PIXEL_LIT with alpha * 257 is one off now and then). No alpha
+static inline __attribute__(( always_inline )) uint4 R_Fade4( uint4 p, uint4 alpha )
+{
+	const ushort8 a = (ushort8)( alpha | alpha << 16 );
+	const ushort8 rb = R_RedBlue( p ) * a + 128, g = R_AlphaGreen( p & 0xFFFFFF ) * a + 128;
+
+	return R_Pixels( rb + ( rb >> 8 ), g + ( g >> 8 ));
 }
 
 static inline __attribute__(( always_inline )) uint4 R_Add4( uint4 src, uint4 dst )

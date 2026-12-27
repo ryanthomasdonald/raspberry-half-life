@@ -49,40 +49,46 @@ typedef enum
 	ROW_MODULATE, // darkens what is there
 } row_style_t;
 
-static inline __attribute__(( always_inline )) uint4 R_RowPixels4( uint4 src, uint4 dst, const row_style_t style, qboolean tinted, const uint4 color[3], uint4 alpha )
+static inline __attribute__(( always_inline )) uint4 R_RowPixels4( uint4 src, uint4 dst, const row_style_t style, const qboolean tinted, const qboolean faded, const color8_t color, uint4 alpha )
 {
-	const uint4 a = src >> 24;
+	uint4 a = src >> 24;
 	uint4 p = tinted ? R_Color4( src, color ) : src;
 
 	if( style == ROW_COPY )
 		return p | PIXEL_OPAQUE;
+
+	const uint4 none = (uint4)( a == 0 );
+
 	if( style == ROW_MODULATE )
 		p = R_Color4( dst, color );
 	else if( style == ROW_ADD ) // (the colour has its own alpha in it already: see _TriColor4f)
-		p = R_Add4( R_Lit4( p, a * 257, a * 257, a * 257 ), dst );
+		p = R_Add4( R_Fade4( p, a ), dst );
 	else
 	{
-		const uint4 x = a * alpha + 127;
+		if( faded ) // times the 2D alpha / 255
+		{
+			const ushort8 x = (ushort8)a * (ushort8)alpha + 127;
 
-		p = R_Blend4(( x + 1 + ( x >> 8 )) >> 8, p, dst ); // (x / 255)
+			a = (uint4)(( x + 1 + ( x >> 8 )) >> 8 ) & 0xFF;
+		}
+		p = R_Blend4( a, p, dst );
 	}
 
-	const uint4 none = (uint4)( a == 0 );
 	return ( p & ~none ) | ( dst & none );
 }
 
-static inline __attribute__(( always_inline )) void R_RowStyle( pixel_t *dest, const pixel_t *src, int count, uint opaque, const row_style_t style, qboolean tinted )
+static inline __attribute__(( always_inline )) void R_RowStyle( pixel_t *dest, const pixel_t *src, int count, uint opaque, const row_style_t style, const qboolean tinted, const qboolean faded )
 {
-	const uint4 color[3] = { (uint4){ 0 } + PIXEL_R( vid.color ) + 1, (uint4){ 0 } + PIXEL_G( vid.color ) + 1, (uint4){ 0 } + PIXEL_B( vid.color ) + 1 };
-	const uint4 alpha = (uint4){ 0 } + vid.alpha;
-	uint4       s, d = { 0 };
+	const color8_t color = R_SetColor8( vid.color );
+	const uint4    alpha = (uint4){ 0 } + vid.alpha;
+	uint4          s, d = { 0 };
 
 	for( ; count >= 4; count -= 4, src += 4, dest += 4 )
 	{
 		memcpy( &s, src, sizeof( s ));
 		if( style != ROW_COPY )
 			memcpy( &d, dest, sizeof( d ));
-		d = R_RowPixels4( s | opaque, d, style, tinted, color, alpha );
+		d = R_RowPixels4( s | opaque, d, style, tinted, faded, color, alpha );
 		memcpy( dest, &d, sizeof( d ));
 	}
 
@@ -91,7 +97,7 @@ static inline __attribute__(( always_inline )) void R_RowStyle( pixel_t *dest, c
 		s = d = (uint4){ 0 };
 		memcpy( &s, src, count * sizeof( *src ));
 		memcpy( &d, dest, count * sizeof( *dest ));
-		d = R_RowPixels4( s | opaque, d, style, tinted, color, alpha );
+		d = R_RowPixels4( s | opaque, d, style, tinted, faded, color, alpha );
 		memcpy( dest, &d, count * sizeof( *dest ));
 	}
 }
@@ -102,6 +108,13 @@ static void R_DrawRow( pixel_t *dest, const pixel_t *source, int count, uint fst
 	const uint     opaque = transparent ? 0 : PIXEL_OPAQUE;
 	const qboolean tinted = vid.color != COLOR_WHITE;
 	pixel_t        row[ROW_PIXELS];
+
+	if( fstep != 0x10000 && !tinted && !transparent && vid.alpha == 255 && vid.rendermode != kRenderTransAdd && vid.rendermode != kRenderScreenFadeModulate )
+	{
+		for( uint u = 0, f = 0; u < count; u++, f += fstep )
+			dest[u] = source[f >> 16] | PIXEL_OPAQUE;
+		return;
+	}
 
 	for( uint f = 0; count > 0; )
 	{
@@ -117,18 +130,18 @@ static void R_DrawRow( pixel_t *dest, const pixel_t *source, int count, uint fst
 		}
 
 		if( vid.rendermode == kRenderTransAdd )
-			R_RowStyle( dest, src, n, opaque, ROW_ADD, tinted );
+			R_RowStyle( dest, src, n, opaque, ROW_ADD, tinted, false );
 		else if( vid.rendermode == kRenderScreenFadeModulate )
-			R_RowStyle( dest, src, n, opaque, ROW_MODULATE, tinted );
-		else if( transparent || vid.alpha < 255 )
-		{
-			if( tinted )
-				R_RowStyle( dest, src, n, opaque, ROW_BLEND, true );
-			else R_RowStyle( dest, src, n, opaque, ROW_BLEND, false );
-		}
+			R_RowStyle( dest, src, n, opaque, ROW_MODULATE, false, false );
+		else if( vid.alpha < 255 )
+			R_RowStyle( dest, src, n, opaque, ROW_BLEND, true, true );
+		else if( transparent && tinted )
+			R_RowStyle( dest, src, n, opaque, ROW_BLEND, true, false );
+		else if( transparent )
+			R_RowStyle( dest, src, n, opaque, ROW_BLEND, false, false );
 		else if( tinted )
-			R_RowStyle( dest, src, n, opaque, ROW_COPY, true );
-		else R_RowStyle( dest, src, n, opaque, ROW_COPY, false );
+			R_RowStyle( dest, src, n, opaque, ROW_COPY, true, false );
+		else R_RowStyle( dest, src, n, opaque, ROW_COPY, false, false );
 
 		f += n * fstep;
 		dest += n;
@@ -317,6 +330,53 @@ void GAME_EXPORT R_DrawStretchPic( float x, float y, float w, float h, float s1,
 
 /*
 =============
+R_FillRow
+
+R_DrawRow with one colour: what doesn't change along the row is worked out before it. On
+Xen the whole screen is tinted, every frame
+=============
+*/
+static inline __attribute__(( always_inline )) uint4 R_FillPixels4( uint4 dst, const row_style_t style, uint4 color, const color8_t c, ushort8 left )
+{
+	if( style == ROW_COPY )
+		return color;
+	if( style == ROW_MODULATE )
+		return R_Color4( dst, c );
+	if( style == ROW_ADD )
+		return R_Add4( color, dst );
+	return PIXEL_OPAQUE | R_Pixels( R_RedBlue( dst ) * left + c.rb, R_AlphaGreen( dst ) * left + c.ag );
+}
+
+static inline __attribute__(( always_inline )) void R_FillRow( pixel_t *dest, int count, pixel_t color, const row_style_t style )
+{
+	const uint4   color4 = (uint4){ 0 } + color;
+	const uint    a = vid.alpha + ( vid.alpha >> 7 ); // as BLEND_ALPHA
+	const ushort8 left = (ushort8){ 0 } + (uint16_t)( 256 - a );
+	color8_t      c = R_SetColor8( color );
+	uint4         d = { 0 };
+
+	if( style == ROW_BLEND )
+	{
+		c.rb = R_RedBlue( color4 ) * (uint16_t)a + 0x80;
+		c.ag = R_AlphaGreen( color4 ) * (uint16_t)a + 0x80;
+	}
+
+	for( ; count >= 4; count -= 4, dest += 4 )
+	{
+		memcpy( &d, dest, sizeof( d ));
+		d = R_FillPixels4( d, style, color4, c, left );
+		memcpy( dest, &d, sizeof( d ));
+	}
+	if( count > 0 )
+	{
+		memcpy( &d, dest, count * sizeof( *dest ));
+		d = R_FillPixels4( d, style, color4, c, left );
+		memcpy( dest, &d, count * sizeof( *dest ));
+	}
+}
+
+/*
+=============
 Draw_Fill
 
 One colour over a rectangle: the HUD's bars, the console's background, and the
@@ -344,11 +404,20 @@ void Draw_Fill( int x, int y, int w, int h )
 
 	R_KeepPicture();
 
-	// (white in our colour is that colour)
-	const pixel_t white = COLOR_WHITE;
+	const pixel_t color = PIXEL_RGB( vid.rgba[0], vid.rgba[1], vid.rgba[2] );
 
 	for( int v = 0; v < h; v++ )
-		R_DrawRow( vid.buffer + ( y + v ) * vid.rowbytes + x, &white, w, 0, false );
+	{
+		pixel_t *dest = vid.buffer + ( y + v ) * vid.rowbytes + x;
+
+		if( vid.rendermode == kRenderScreenFadeModulate )
+			R_FillRow( dest, w, color, ROW_MODULATE );
+		else if( vid.rendermode == kRenderTransAdd ) // (alpha is in the colour already: see _TriColor4f)
+			R_FillRow( dest, w, color, ROW_ADD );
+		else if( vid.alpha < 255 )
+			R_FillRow( dest, w, color, ROW_BLEND );
+		else R_FillRow( dest, w, color, ROW_COPY );
+	}
 }
 
 /*
