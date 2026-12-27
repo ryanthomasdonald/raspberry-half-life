@@ -13,7 +13,8 @@ is in full colour, as fast. Update 5: 60 FPS (RENDER 7.0 ms) in the lab with the
 headcrab in the tube, no more hitches at a line of speech. Update 6: autosaves can't
 be noticed. The slow spot left is just after the resonance cascade (`c1a0e`, 150
 pieces of debris, lightning, a full-screen flash): 17 to 20 ms a frame, of which 10
-on the main thread and 3.7 scaling. Update 7 is about those (to be measured).
+on the main thread and 3.7 scaling. Update 7: 60 FPS there (`c1a0e` averages 7.0 ms
+instead of 10.7), but for 20 ms frames at the first arrival on Xen (update 8).
 
 **The Pi 5 image** (`RHL_BOARD=pi5`) is Raspberry DOOM's, proven on hardware: the
 same kernel commit with bcm2712's configuration and 4K pages, code for the
@@ -76,6 +77,10 @@ Then: Opposing Force and Blue Shift.
   without the line before, so the bands don't wait for each other. The spans are
   drawn from where each band left them. Preparing a surface may need the queue
   drawn half way (conveyor belts, a surface shared by two entities): `R_StartWorld`.
+* **Triangles are drawn four pixels at a time** (`R_TrianglePixels4`), with GCC's
+  vector types: NEON on the Pis, SSE on a PC, the same code and the same bits.
+  About 10 cycles a pixel on a Cortex-A72 instead of 28. Arriving on Xen, the beams
+  cover the screen 3.7 times.
 * **What is out of view isn't drawn** (`R_CullBox`): upstream's software renderer
   transformed, lit and clipped away everything in the same part of the world, 70%
   of the models, sprites and beams.
@@ -115,6 +120,9 @@ Then: Opposing Force and Blue Shift.
   has, and without them left its answer as it was: whatever was on the stack. One
   made out of view stayed invisible, as the surface was repainted in the next frame
   or never. Across a surface's left edge they were stretched.
+* Pictures drawn in normal mode kept their transparent parts, which OpenGL doesn't: the
+  loading screen had holes where it is black.
+* The quit signal (SIGTERM) could land on a helper thread, which then hung quitting.
 * Most of a conveyor belt was lit with the light of whichever surface was drawn
   before it.
 * At every connection (each level change), a loop counted from zero up to a random
@@ -139,6 +147,9 @@ Worth offering upstream.
   reading its whole folder again: 7 to 40 ms for a sound that was in the cache.
 * **Swinging the crowbar along a wall leaves no mark**: Half-Life's own code. The wall
   is touched sideways, and the hit is noted at the player's eyes.
+* **`__builtin_convertvector` from 16 to 32 bits** compiles to a move per number on
+  ARM (GCC 14): `__builtin_shuffle` with zeros is one instruction. `llvm-mca
+  -mcpu=cortex-a72` on the assembly tells what a loop costs on the Pi, without one.
 * **Flickering lights**: 200 to 300 surfaces to light again in one frame. Brush
   models are cut up by the world's walls: each piece asked for the same surface.
 * **Two test runs must not share a game folder**: the level changes write the

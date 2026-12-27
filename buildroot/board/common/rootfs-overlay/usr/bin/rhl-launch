@@ -171,6 +171,7 @@ blank
 # (Copied to RAM: the card's drive can then be made writable for saves. Not in a
 # release image.)
 ENGINE=/usr/lib/rhl
+version=$(cut -d' ' -f1 /etc/rhl-version 2>/dev/null)
 # (one built for the Pi 5's processor doesn't run on a Pi 4)
 board=pi4
 grep -q bcm2712 /proc/device-tree/compatible 2>/dev/null && board=pi5
@@ -183,9 +184,11 @@ elif [ ! -e /etc/rhl-release ] && [ -r /boot/engine/libxash.so ]; then
 		ENGINE=/tmp/engine
 		[ -r /boot/engine/xash3d ] && cp /boot/engine/xash3d /tmp/engine/
 		chmod 755 /tmp/engine/*
-		echo "rhl-launch: engine from the card: $(cat /boot/engine/version.txt 2>/dev/null)" >> /tmp/rhl-boot.log
+		version=$(cat /boot/engine/version.txt 2>/dev/null)
+		echo "rhl-launch: engine from the card: $version" >> /tmp/rhl-boot.log
 	fi
 fi
+export RHL_ENGINE="$version ($board)" # for slow-frames.txt
 # The game loads most sounds the first time they are heard, and some pictures the
 # first time they are seen. Off the card that takes a frame or two: after each save
 # Linux has forgotten where the card's files are (cardguard.c changes how it is

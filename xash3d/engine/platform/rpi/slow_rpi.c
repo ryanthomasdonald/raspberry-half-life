@@ -62,6 +62,7 @@ static struct
 	char     lines[MAX_LINES][200];
 	uint     numlines; // ever
 	qboolean unsaved;
+	double   began;
 	double   written;
 	FILE     *csv;
 	double   *ref_drawing; // libref_soft's own account
@@ -120,7 +121,11 @@ static void SL_Write( void )
 	if( !f )
 		return;
 
-	FS_Printf( f, "Raspberry Half-Life: where the time goes (ms a frame; %.1f is 60 FPS)\n\n", SLOW_MS );
+	const char *engine = getenv( "RHL_ENGINE" ); // the launcher knows
+
+	FS_Printf( f, "Raspberry Half-Life: where the time goes (ms a frame; %.1f is 60 FPS)\n", SLOW_MS );
+	FS_Printf( f, "Engine: %s. Running for %.1f minutes.\n", COM_StringEmptyOrNULL( engine ) ? "?" : engine, ( sl.written - sl.began ) / 60.0 );
+	FS_Printf( f, "(A new file each time the game starts. The Pi has no clock: ignore the file's date.)\n\n" );
 	for( int i = 0; i < sl.nummaps; i++ )
 	{
 		const slowmap_t *m = &sl.maps[i];
@@ -223,7 +228,7 @@ void RPi_SlowFrameEnd( void )
 		}
 		sl.on = sl.csv || ( on && atoi( on )) ? 1 : -1;
 		sl.main = pthread_self();
-		sl.written = SL_Now();
+		sl.began = sl.written = SL_Now();
 	}
 	if( sl.on != 1 )
 		return;

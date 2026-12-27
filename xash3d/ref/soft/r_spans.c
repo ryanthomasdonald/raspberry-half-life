@@ -304,6 +304,90 @@ static inline int R_CeilDiv( int a, int b ) // (b > 0)
 
 /*
 ==============
+R_TrianglePixels4
+
+Four pixels of a triangle at once, for the processor's vector unit (NEON on the Pi,
+SSE on a PC). To the bit what R_TriangleStyle does one by one. Lightning in your face
+is a million of them a frame
+==============
+*/
+typedef uint32_t uint4 __attribute__(( vector_size( 16 )));
+typedef int32_t  int4 __attribute__(( vector_size( 16 )));
+typedef uint8_t  byte16 __attribute__(( vector_size( 16 )));
+typedef int16_t  short8 __attribute__(( vector_size( 16 )));
+
+static inline __attribute__(( always_inline )) uint4 R_Lit4( uint4 p, uint4 r, uint4 g, uint4 b )
+{
+	return ( p & PIXEL_OPAQUE )
+		| ((( p >> 16 & 0xFF ) * r + 0x8000 ) & 0xFF0000 )
+		| ((( p >> 8 & 0xFF ) * g + 0x8000 ) >> 8 & 0xFF00 )
+		| ((( p & 0xFF ) * b + 0x8000 ) >> 16 );
+}
+
+static inline __attribute__(( always_inline )) uint4 R_Blend4( uint4 alpha, uint4 src, uint4 dst )
+{
+	const uint4 a = alpha + ( alpha >> 7 ), b = 256 - a;
+	const uint4 rb = (( src & 0xFF00FF ) * a + ( dst & 0xFF00FF ) * b + 0x800080 ) >> 8;
+	const uint4 g = (( src >> 8 & 0xFF ) * a + ( dst >> 8 & 0xFF ) * b + 0x80 ) & 0xFF00;
+
+	return PIXEL_OPAQUE | ( rb & 0xFF00FF ) | g;
+}
+
+static inline __attribute__(( always_inline )) void R_TrianglePixels4( pixel_t *pdest, short *pz, uint4 texel, uint4 l, uint4 zi, const tricmd_t *c, const triangle_style_t style )
+{
+	const short8 zero = { 0 };
+	short8 depth = { 0 }; // (four)
+	uint4  was, now;
+	int4   draw = ( texel >> 24 ) != 0;
+
+	memcpy( &was, pdest, sizeof( was ));
+	if( style != TRI_GLOW )
+	{
+		// each to the upper half of 32 bits, as zi has it
+		memcpy( &depth, pz, sizeof( *pz ) * 4 );
+		draw &= (int4)( zi & 0xFFFF0000 ) >= (int4)__builtin_shuffle( zero, depth, (short8){ 0, 8, 1, 9, 2, 10, 3, 11 } );
+	}
+
+	if( style == TRI_ADDITIVE || style == TRI_GLOW || style == TRI_TEXTURE_ADDITIVE )
+	{
+		if( style == TRI_TEXTURE_ADDITIVE )
+			l = l * (( texel >> 24 ) + 1 ) >> 8;
+
+		// a channel that would overflow is full
+		const byte16 light = (byte16)R_Lit4( texel, l * c->tint[0] >> 8, l * c->tint[1] >> 8, l * c->tint[2] >> 8 );
+		const byte16 sum = light + (byte16)was;
+
+		now = (uint4)( sum | (byte16)( sum < light )) | PIXEL_OPAQUE;
+	}
+	else
+	{
+		now = style == TRI_ENTITY_BLENDED ? texel : R_Lit4( texel, l * c->tint[0] >> 8, l * c->tint[1] >> 8, l * c->tint[2] >> 8 );
+
+		if( style != TRI_FILL )
+		{
+			uint4 alpha = { c->alpha, c->alpha, c->alpha, c->alpha };
+
+			if( style == TRI_TEXTURE_BLENDED ) // ( x / 255, right up to 65535)
+				alpha = c->alpha == 255 ? texel >> 24 : (( alpha * ( texel >> 24 ) + 127 ) * 0x8081u ) >> 23;
+			now = R_Blend4( alpha, now, was );
+		}
+	}
+
+	now = ( now & (uint4)draw ) | ( was & ~(uint4)draw );
+	memcpy( pdest, &now, sizeof( now ));
+
+	if( style == TRI_FILL )
+	{
+		const short8 upper = { 1, 3, 5, 7, 1, 3, 5, 7 };
+		const short8 z = __builtin_shuffle( (short8)zi, upper ), drawn = __builtin_shuffle( (short8)draw, upper );
+
+		depth = ( z & drawn ) | ( depth & ~drawn );
+		memcpy( pz, &depth, sizeof( *pz ) * 4 );
+	}
+}
+
+/*
+==============
 R_DrawTriangleLines
 
 A triangle's lines from first to last (not included)
@@ -358,7 +442,28 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 		pixel_t *pdest = d_viewbuffer + v * r_screenwidth + left;
 		short   *pz = d_pzbuffer + v * d_zwidth + left;
 
-		for( int i = 0; i < count; i++, s += c->sstepx, t += c->tstepx, light += c->lstepx, zi += c->zstepx )
+		int i = 0;
+
+		if( inside && count >= 4 )
+		{
+			const uint sstep = c->sstepx, tstep = c->tstepx, lstep = c->lstepx, zstep = c->zstepx;
+			const pixel_t *skin = c->skin;
+			uint4 l4 = { light, light + lstep, light + lstep * 2, light + lstep * 3 };
+			uint4 zi4 = { zi, zi + zstep, zi + zstep * 2, zi + zstep * 3 };
+
+			for( ; i + 4 <= count; i += 4, l4 += lstep * 4, zi4 += zstep * 4 )
+			{
+				uint4 texel;
+
+				for( int j = 0; j < 4; j++, s += sstep, t += tstep )
+					texel[j] = skin[( s >> 16 ) + ( t >> 16 ) * width];
+				R_TrianglePixels4( &pdest[i], &pz[i], texel, l4, zi4, c, style );
+			}
+			light += i * lstep;
+			zi += i * zstep;
+		}
+
+		for( ; i < count; i++, s += c->sstepx, t += c->tstepx, light += c->lstepx, zi += c->zstepx )
 		{
 			const short z = (int)zi >> 16;
 

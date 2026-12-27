@@ -79,7 +79,9 @@ static void R_DrawStretchPicImplementation( int x, int y, int w, int h, int s1, 
 	if( pic->alpha_pixels )
 	{
 		buffer = pic->alpha_pixels;
-		transparent = true;
+		// (as in OpenGL: a picture drawn the normal way hides all that is behind it. The
+		// black of the loading picture is transparent, says its file)
+		transparent = vid.rendermode != kRenderNormal;
 	}
 	else
 		buffer = pic->pixels[0];
