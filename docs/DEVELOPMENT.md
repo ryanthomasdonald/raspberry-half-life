@@ -25,8 +25,15 @@ autosaves with a quarter less to do. On a Pi 4 at 960x600: scaling 1.7 ms down t
 `c1a0e` 7.8 ms a frame down to 6.9, no slow frame in `c1a0c` (worst 15.6). At a size that
 isn't an exact 2x it was 18 ms, 10.5 of them scaling. Update 14: the display chip does
 those too: 1280x800 averages 9.0 ms in `c1a0e` and 9.6 in `c1a0c`, with 0.9% of the
-cascade's frames too slow and the menus at 15 to 23 ms. Update 15 (not yet tried on a
-Pi): glows, lightning and water eight pixels at a time, menus and HUD on all cores.
+cascade's frames too slow and the menus at 15 to 23 ms. Update 15 has glows, lightning
+and water eight pixels at a time, and menus and HUD on all cores: the menus are down to
+5.5 ms (8.8 at 1280x800), but arriving on Xen takes as long as before, 16.5 ms of
+drawing. Where the main thread was says that it waits for its pixels: a strip of the
+screen with its depth is 120 KB, the cache 32. And 2.3 ms of a slow frame of lightning
+went into looking up the light on pieces of debris. Update 16 looks that up every 50 ms
+(`R_KnownLight`), and tries overlapping triangles in tiles: each frame another of three
+ways, timed (`r_tilestats`), as a PC can't say which is best. The end of
+`slow-frames.txt` does.
 
 **The Pi 5 image** (`RHL_BOARD=pi5`) is Raspberry DOOM's, proven on hardware: the
 same kernel commit with bcm2712's configuration and 4K pages, code for the

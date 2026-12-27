@@ -277,6 +277,15 @@ extern gl_globals_t   tr;
 #define r_numEntities ( tr.draw_list->num_solid_entities + tr.draw_list->num_trans_entities )
 #define r_numStatics  ( r_stats.c_client_ents )
 
+#define SMALL_PICTURES 3
+
+typedef struct
+{
+	short   how[6];  // drawn at this size, this part of it
+	uint    used;    // when, last
+	pixel_t *pixels; // like that, if it was so twice
+} smallpic_t;
+
 typedef struct image_s
 {
 	char           name[256];       // game path, including extension (can be store image programs)
@@ -300,11 +309,7 @@ typedef struct image_s
 	pixel_t        *pixels[4];                              // mip levels
 	pixel_t        *alpha_pixels;                           // mip levels
 
-	struct
-	{
-		int     w, h, s1, t1, s2, t2; // drawn at this size last time, this part of it
-		pixel_t *pixels;              // like that, if it was so twice
-	} small;                                                // see R_SmallPicture
+	smallpic_t     small[SMALL_PICTURES];                   // see R_SmallPicture
 
 	uint           hashValue;
 	struct image_s *nextHash;

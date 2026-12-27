@@ -108,6 +108,10 @@ void CL_SetIdealPitch( void )
 	if( cl.local.onground == -1 )
 		return;
 
+	// (six traces, for whoever plays without the mouse: the slope is the same next frame)
+	if( host.framecount % 4 )
+		return;
+
 	angleval = cl.viewangles[YAW] * M_PI2 / 360.0f;
 	SinCos( angleval, &sinval, &cosval );
 

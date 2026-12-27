@@ -83,6 +83,7 @@ static struct
 	double   written;
 	FILE     *csv;
 	double   *ref_drawing; // libref_soft's own account
+	uint64_t *ref_tiles, tiles[6]; // and its try-out of three ways: nanoseconds, pixels
 	double   last_drawing;
 } sl;
 
@@ -350,6 +351,15 @@ static void SL_Write( void )
 		if( line->more )
 			FS_Printf( f, "%-22s         ... and %u more like it, the slowest %.1f\n", "", line->more, line->worst * 1e3 );
 	}
+	if( sl.tiles[3] && sl.tiles[4] && sl.tiles[5] )
+	{
+		static const char *const ways[3] = { "whole lines", "tiles of 512", "tiles of 256" };
+
+		FS_Printf( f, "\nOverlapping triangles, nanoseconds a pixel:" );
+		for( int i = 0; i < 3; i++ )
+			FS_Printf( f, "%s %s %.2f (%.1f million)", i ? "," : "", ways[i], (double)sl.tiles[i] / sl.tiles[i + 3], sl.tiles[i + 3] / 1e6 );
+		FS_Printf( f, "\n" );
+	}
 	PR_Write( f );
 	FS_Close( f );
 }
@@ -363,7 +373,12 @@ static void SL_FrameDone( double now )
 
 	// the drawing on all cores is timed by the renderer
 	if( !sl.ref_drawing && ref.hInstance )
+	{
 		sl.ref_drawing = COM_GetProcAddress( ref.hInstance, "r_drawing_seconds" );
+		sl.ref_tiles = COM_GetProcAddress( ref.hInstance, "r_tilestats" );
+	}
+	if( sl.ref_tiles )
+		memcpy( sl.tiles, sl.ref_tiles, sizeof( sl.tiles )); // (gone with the library when the file is written last)
 	if( sl.ref_drawing )
 	{
 		const double drawing = *sl.ref_drawing - sl.last_drawing;
@@ -521,6 +536,7 @@ void RPi_SlowFrameStart( void )
 void RPi_SlowShutdown( void )
 {
 	sl.ref_drawing = NULL;
+	sl.ref_tiles = NULL;
 	PR_Stop();
 	if( sl.on == 1 && sl.nummaps )
 		SL_Write();

@@ -14,6 +14,9 @@ GNU General Public License for more details.
 */
 
 #include <stdatomic.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #include "r_local.h"
 #include "r_vector.h"
 
@@ -232,6 +235,16 @@ static inline uint R_Covered( int i, int t, int size, int count )
 	return part >= size ? 256 : ( part * 256 + size / 2 ) / size;
 }
 
+// c more of the four channels of x, times weight
+static inline __attribute__(( always_inline )) uint4 R_Weigh( uint4 sum, uint64_t x, uint weight )
+{
+#ifdef __ARM_NEON
+	return (uint4)vmlal_n_u16( (uint32x4_t)sum, vcreate_u16( x ), weight );
+#else
+	return sum + (uint4)__builtin_shuffle( (ushort8)(long2){ x, 0 }, (ushort8){ 0 }, (ushort8){ 0, 8, 1, 9, 2, 10, 3, 11 } ) * weight;
+#endif
+}
+
 static void R_ScaleTexels( pixel_t *dst, int w, int h, const pixel_t *src, int pitch, int sw, int th, const qboolean alpha )
 {
 	static uint64_t column[MAX_SCALED + 4]; // a texel's channels, 16 bits each
@@ -253,35 +266,46 @@ static void R_ScaleTexels( pixel_t *dst, int w, int h, const pixel_t *src, int p
 			from = to;
 		}
 
-		for( int x = 0; x < w; x++ ) // then across
+		// then across. The end of texel u is part / sw into the pixel: see R_Covered
+		const uint64_t each = ((uint64_t)256 << 32 ) / sw;
+		int part = w; // of texel 0 in pixel 0
+
+		for( int x = 0, u = 0; x < w; x++ )
 		{
-			uint c[4] = { 0x8000, 0x8000, 0x8000, 0x8000 };
+			uint4 sum = { 0x8000, 0x8000, 0x8000, 0x8000 };
+			uint  from = 0;
 
-			for( uint u = x * sw / w, from = 0; from < 256; u++ )
+			for( ; part < sw; u++, part += w )
 			{
-				const uint to = R_Covered( x, u, sw, w ), part = to - from;
+				const uint to = ( part * each + ( 1u << 31 )) >> 32;
 
-				for( int i = 0; i < 4; i++ )
-					c[i] += ( column[u] >> 16 * i & 0xFFFF ) * part;
+				sum = R_Weigh( sum, column[u], to - from );
 				from = to;
 			}
-
-			pixel_t p = c[0] >> 16 | c[1] >> 16 << 8 | c[2] >> 16 << 16 | PIXEL_OPAQUE;
-
-			if( alpha )
+			sum = R_Weigh( sum, column[u], 256 - from );
+			if( part == sw ) // it ends with the pixel
 			{
-				const uint a = c[3] >> 16;
+				u++;
+				part += w;
+			}
+			part -= sw;
+
+			const byte16  bytes = (byte16)sum; // the third of each four is the value
+			const pixel_t p = ((uint4)__builtin_shuffle( bytes, (byte16){ 2, 6, 10, 14, 2, 6, 10, 14, 2, 6, 10, 14, 2, 6, 10, 14 } ))[0];
+
+			if( !alpha )
+				*dst++ = p | PIXEL_OPAQUE;
+			else
+			{
+				const uint a = PIXEL_A( p );
 
 				if( a == 0 )
-					p = 0;
-				else if( a < 255 )
-				{
-					p = a << 24;
-					for( int i = 0; i < 3; i++ )
-						p |= Q_min((( c[i] >> 16 ) * 255 + a / 2 ) / a, 255 ) << 8 * i;
-				}
+					*dst++ = 0;
+				else if( a == 255 )
+					*dst++ = p;
+				else *dst++ = a << 24 | Q_min(( PIXEL_R( p ) * 255 + a / 2 ) / a, 255 ) << 16
+					| Q_min(( PIXEL_G( p ) * 255 + a / 2 ) / a, 255 ) << 8 | Q_min(( PIXEL_B( p ) * 255 + a / 2 ) / a, 255 );
 			}
-			*dst++ = p;
 		}
 	}
 }
@@ -301,49 +325,67 @@ uint r_smalltexels; // this frame
 
 void R_FreeSmallPicture( image_t *pic )
 {
-	if( pic->small.pixels )
+	for( int i = 0; i < SMALL_PICTURES; i++ )
 	{
+		if( !pic->small[i].pixels )
+			continue;
 		R_FinishPictures(); // (it may be in the queue)
-		Mem_Free( pic->small.pixels );
+		Mem_Free( pic->small[i].pixels );
 	}
-	memset( &pic->small, 0, sizeof( pic->small ));
+	memset( pic->small, 0, sizeof( pic->small ));
 }
 
-static qboolean R_SmallPicture( image_t *pic, int w, int h, int s1, int t1, int s2, int t2 )
+static const pixel_t *R_SmallPicture( image_t *pic, int w, int h, int s1, int t1, int s2, int t2 )
 {
-	const int sw = s2 - s1, th = t2 - t1;
+	static uint  clock;
+	const int    sw = s2 - s1, th = t2 - t1;
+	const short  how[6] = { w, h, s1, t1, s2, t2 };
+	smallpic_t   *s = NULL, *oldest = &pic->small[0];
 
-	if(( sw == w && th == h ) || sw > MAX_SCALED )
-		return false;
+	if(( sw == w && th == h ) || sw > MAX_SCALED || w > MAX_SCALED )
+		return NULL;
 
-	if( pic->small.w != w || pic->small.h != h || pic->small.s1 != s1 || pic->small.t1 != t1 || pic->small.s2 != s2 || pic->small.t2 != t2 )
+	// (more than one: a digit is 26 pixels wide here and 27 there)
+	for( int i = 0; i < SMALL_PICTURES && !s; i++ )
 	{
-		R_FreeSmallPicture( pic );
-		pic->small.w = w;
-		pic->small.h = h;
-		pic->small.s1 = s1;
-		pic->small.t1 = t1;
-		pic->small.s2 = s2;
-		pic->small.t2 = t2;
-		return false;
+		if( !memcmp( pic->small[i].how, how, sizeof( how )))
+			s = &pic->small[i];
+		if( pic->small[i].used < oldest->used )
+			oldest = &pic->small[i];
+	}
+	clock++;
+
+	if( !s )
+	{
+		if( oldest->pixels )
+		{
+			R_FinishPictures();
+			Mem_Free( oldest->pixels );
+		}
+		memcpy( oldest->how, how, sizeof( how ));
+		oldest->pixels = NULL;
+		oldest->used = clock;
+		return NULL;
 	}
 
-	if( pic->small.pixels )
-		return true;
+	s->used = clock;
+	if( s->pixels )
+		return s->pixels;
 	if( r_smalltexels >= SMALL_TEXELS )
-		return false;
+		return NULL;
 	r_smalltexels += Q_max( sw * th, w * h );
 
-	pic->small.pixels = Mem_Malloc( r_temppool, w * h * sizeof( pixel_t ));
-	R_ScaleTexels( pic->small.pixels, w, h, pic->pixels[0] + t1 * pic->width + s1, pic->width, sw, th, false );
-	return true;
+	s->pixels = Mem_Malloc( r_temppool, w * h * sizeof( pixel_t ));
+	R_ScaleTexels( s->pixels, w, h, pic->pixels[0] + t1 * pic->width + s1, pic->width, sw, th, false );
+	return s->pixels;
 }
 
 /*
 =============
 R_ScaledOnce
 
-The other small ones, and those with alpha (text): made for this one time
+The other small ones, and those with alpha (text): made for this one time. (Not the
+menu's background, while it waits for its turn above: that is five million texels)
 =============
 */
 #define SCALED_ONCE   16384 // pixels, at most
@@ -354,8 +396,9 @@ static pixel_t scaled[SCALED_PIXELS];
 
 static const pixel_t *R_ScaledOnce( int w, int h, const pixel_t *src, int pitch, int sw, int th, qboolean alpha )
 {
-	if(( sw == w && th == h ) || w * h > SCALED_ONCE || sw * th > SCALED_ONCE * 4 || sw > MAX_SCALED )
+	if(( sw == w && th == h ) || w * h > SCALED_ONCE || sw * th > SCALED_ONCE || r_smalltexels >= SMALL_TEXELS )
 		return NULL;
+	r_smalltexels += sw * th;
 
 	if( numscaled + w * h > SCALED_PIXELS )
 		R_FinishPictures();
@@ -611,9 +654,9 @@ static void R_DrawStretchPicImplementation( int x, int y, int w, int h, int s1, 
 
 	const pixel_t *made = NULL;
 
-	if( skip == 0 && !transparent && R_SmallPicture( pic, w, h, s1, t1, s2, t2 ))
-		made = pic->small.pixels;
-	else if( skip == 0 )
+	if( skip == 0 && !transparent )
+		made = R_SmallPicture( pic, w, h, s1, t1, s2, t2 );
+	if( skip == 0 && !made )
 		made = R_ScaledOnce( w, h, buffer + t1 * pic->width + s1, pic->width, s2 - s1, t2 - t1, transparent );
 
 	picture_t *p = R_QueuePicture( PIC_PICTURE, x, y, w, height );

@@ -787,7 +787,7 @@ static inline void R_NextLine( triside_t *side )
 	}
 }
 
-static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricmd_t *c, int first, int last, const triangle_style_t style )
+static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricmd_t *c, int first, int last, int from, int to, const triangle_style_t style )
 {
 	const uint tintr = c->tint[0], tintg = c->tint[1], tintb = c->tint[2];
 	const uint coloralpha = c->alpha;
@@ -824,6 +824,9 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 			left = right;
 			right = swap;
 		}
+
+		left = Q_max( left, from );
+		right = Q_min( right, to );
 
 		const int count = right - left;
 
@@ -940,17 +943,17 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 	}
 }
 
-static void R_DrawTriangleLines( const tricmd_t *c, int first, int last )
+static void R_DrawTriangleLines( const tricmd_t *c, int first, int last, int from, int to )
 {
 	switch( c->style )
 	{
-	case TRI_FILL: R_TriangleStyle( c, first, last, TRI_FILL ); break;
-	case TRI_BLENDED: R_TriangleStyle( c, first, last, TRI_BLENDED ); break;
-	case TRI_TEXTURE_BLENDED: R_TriangleStyle( c, first, last, TRI_TEXTURE_BLENDED ); break;
-	case TRI_ADDITIVE: R_TriangleStyle( c, first, last, TRI_ADDITIVE ); break;
-	case TRI_TEXTURE_ADDITIVE: R_TriangleStyle( c, first, last, TRI_TEXTURE_ADDITIVE ); break;
-	case TRI_GLOW: R_TriangleStyle( c, first, last, TRI_GLOW ); break;
-	case TRI_ENTITY_BLENDED: R_TriangleStyle( c, first, last, TRI_ENTITY_BLENDED ); break;
+	case TRI_FILL: R_TriangleStyle( c, first, last, from, to, TRI_FILL ); break;
+	case TRI_BLENDED: R_TriangleStyle( c, first, last, from, to, TRI_BLENDED ); break;
+	case TRI_TEXTURE_BLENDED: R_TriangleStyle( c, first, last, from, to, TRI_TEXTURE_BLENDED ); break;
+	case TRI_ADDITIVE: R_TriangleStyle( c, first, last, from, to, TRI_ADDITIVE ); break;
+	case TRI_TEXTURE_ADDITIVE: R_TriangleStyle( c, first, last, from, to, TRI_TEXTURE_ADDITIVE ); break;
+	case TRI_GLOW: R_TriangleStyle( c, first, last, from, to, TRI_GLOW ); break;
+	case TRI_ENTITY_BLENDED: R_TriangleStyle( c, first, last, from, to, TRI_ENTITY_BLENDED ); break;
 	}
 }
 
@@ -1064,6 +1067,64 @@ static void R_DrawSkySpan( const spanqueue_t *q, const spanitem_t *span )
 	}
 }
 
+/*
+==============
+R_DrawTriangles
+
+The triangles from r on, up to something else: returns the last. If they cover the strip
+many times over (lightning, smoke), then in tiles, all of them in one before the next: a
+strip and its depth are 120 KB, a Pi 4's core has a cache of 32, and each triangle would
+have to wait for its pixels anew
+==============
+*/
+// with 16 lines, and their depth, 256 are 24 KB. Which is best on a Pi is being measured:
+// each frame another, and the time and (about) the pixels of each for slow-frames.txt
+static const int tile_widths[3] = { 1 << 16, 512, 256 };
+
+EXPORT struct { _Atomic uint64_t nanoseconds[3], pixels[3]; } r_tilestats; // (slow_rpi.c)
+
+static const spanitem_t *R_DrawTriangles( const spanqueue_t *q, const spanitem_t *r, const spanitem_t *end, int strip )
+{
+	const int first = strip << STRIP_SHIFT, last = first + ( 1 << STRIP_SHIFT );
+	const spanitem_t *next;
+	int pixels = 0; // about
+
+	for( next = r; next < end && next->count < 0; next++ )
+	{
+		const tricmd_t *c = &q->tris[next->cmd];
+		const int lines = Q_min( last, c->v[2] ) - Q_max( first, c->v[0] );
+		const int width = Q_max( c->u[0], Q_max( c->u[1], c->u[2] )) - Q_min( c->u[0], Q_min( c->u[1], c->u[2] ));
+
+		pixels += lines * width / 2;
+	}
+
+	if( pixels < 2 * vid.width << STRIP_SHIFT )
+	{
+		for( ; r < next; r++ )
+			R_DrawTriangleLines( &q->tris[r->cmd], first, last, 0, vid.width );
+		return next - 1;
+	}
+
+	const int    way = tr.realframecount % 3, width = tile_widths[way];
+	const double started = gEngfuncs.pfnTime();
+
+	for( int from = 0; from < vid.width; from += width )
+	{
+		const int to = Q_min( from + width, vid.width );
+
+		for( const spanitem_t *t = r; t < next; t++ )
+		{
+			const tricmd_t *c = &q->tris[t->cmd];
+
+			if(( c->u[0] < to || c->u[1] < to || c->u[2] < to ) && ( c->u[0] >= from || c->u[1] >= from || c->u[2] >= from ))
+				R_DrawTriangleLines( c, first, last, from, to );
+		}
+	}
+	atomic_fetch_add( &r_tilestats.nanoseconds[way], (uint64_t)(( gEngfuncs.pfnTime() - started ) * 1e9 ));
+	atomic_fetch_add( &r_tilestats.pixels[way], pixels );
+	return next - 1;
+}
+
 static void R_DrawStrips( void *arg )
 {
 	spanqueue_t *q = arg;
@@ -1104,7 +1165,7 @@ static void R_DrawStrips( void *arg )
 		for( const spanitem_t *r = &q->sorted[q->first[strip]]; r < end; r++ )
 		{
 			if( r->count < 0 )
-				R_DrawTriangleLines( &q->tris[r->cmd], strip << STRIP_SHIFT, ( strip + 1 ) << STRIP_SHIFT );
+				r = R_DrawTriangles( q, r, end, strip );
 			else if( q->cmds[r->cmd].style == SPAN_SKY )
 				R_DrawSkySpan( q, r );
 			else R_DrawSurfaceSpan( &q->cmds[r->cmd], r );
@@ -1531,7 +1592,7 @@ void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalver
 
 	if( vid.is2d )
 	{
-		R_DrawTriangleLines( t, 0, vid.height );
+		R_DrawTriangleLines( t, 0, vid.height, 0, vid.width );
 		return;
 	}
 
