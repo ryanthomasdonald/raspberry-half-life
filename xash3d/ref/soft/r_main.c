@@ -1005,6 +1005,7 @@ static void R_EdgeDrawing( void )
 
 	// display all edges
 	R_ScanEdges();
+	R_KickSpans(); // the helpers draw it, while we go on
 }
 
 /*
@@ -1069,6 +1070,7 @@ void GAME_EXPORT R_RenderScene( void )
 	R_SetupFrustum();
 	R_SetupFrame();
 
+	memcpy( r_framedlights, gp_dlights, sizeof( r_framedlights ));
 	tr.dlightframecount = R_PushDlights( WORLDMODEL, tr.framecount );
 	R_SetupModelviewMatrix( RI.worldviewMatrix );
 	R_SetupProjectionMatrix( RI.projectionMatrix );

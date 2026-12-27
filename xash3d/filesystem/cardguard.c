@@ -176,9 +176,12 @@ static void *CG_Thread( void *arg )
 		if( op )
 		{
 			pthread_mutex_unlock( &cg.lock );
-			CG_Begin();
-			CG_Do( op );
-			CG_End();
+			if( op->fd >= 0 || access( op->path, F_OK ) == 0 ) // (nothing to rename or delete: leave the card alone)
+			{
+				CG_Begin();
+				CG_Do( op );
+				CG_End();
+			}
 			pthread_mutex_lock( &cg.lock );
 
 			cg.queue = op->next;

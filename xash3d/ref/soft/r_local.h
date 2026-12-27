@@ -472,6 +472,7 @@ void TriRenderMode( int mode );
 void TriBegin( int mode );
 void TriEnd( void );
 void TriTexCoord2f( float u, float v );
+extern qboolean tri_color_valid;
 void TriVertex3fv( const float *v );
 void TriVertex3f( float x, float y, float z );
 void TriColor4f( float r, float g, float b, float a );
@@ -779,13 +780,15 @@ typedef struct surfcache_s
 {
 	struct surfcache_s *next;
 	struct surfcache_s **owner;                     // NULL is an empty chunk of memory
-	int                lightadj[MAXLIGHTMAPS];      // checked for strobe flush
 	int                dlight;
 	int                size;                                // including header
 	unsigned           width;
 	unsigned           height;                      // DEBUG only needed for debug
 	float              mipscale;
 	image_t            *image;
+	image_t            *builtimage;                 // what it was last made with, when and for whom
+	int                frame;
+	cl_entity_t        *entity;
 	unsigned int       batch;                       // the last one that draws from it (r_spanbatch)
 	byte               data[4];                     // width*height elements
 } surfcache_t;
@@ -854,7 +857,6 @@ void D_ViewChanged( void );
 
 // callbacks to Quake
 
-extern drawsurf_t r_drawsurf;
 
 void R_DrawSurface( void );
 
@@ -890,6 +892,23 @@ extern unsigned int r_spanbatch;
 void R_QueueSpans( const espan_t *spans, span_style_t style, int alpha, int height );
 void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalvert_t *c );
 void R_FlushSpans( void );
+void R_KickSpans( void );
+void R_FinishSpans( unsigned int batch );
+
+// a surface's texture to be lit
+typedef struct
+{
+	msurface_t  *surf;
+	surfcache_t *cache;
+	image_t     *image;
+	int         mip, width, height;
+	qboolean    moved;
+	matrix4x4   matrix;
+} surfjob_t;
+
+surfjob_t *R_QueueSurface( void );
+extern dlight_t r_framedlights[MAX_DLIGHTS];
+void R_BuildSurface( const surfjob_t *job );
 void R_DiscardSpans( void );
 void R_ShutdownSpans( void );
 

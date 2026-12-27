@@ -61,11 +61,16 @@ Then: Opposing Force and Blue Shift.
   to memory, and a thread puts them on the card, in order. The running game's own
   `save/*.HL?` files never leave RAM.
 * **The whole 3D view is drawn on every core** (`ref/soft/r_spans.c`). The main
-  thread queues spans (world, brush models) and triangles (models, sprites, beams);
-  threads take strips of 16 lines and draw each strip's share in the order it was
-  queued. Exactly the same picture for any number of threads (`sw_threads`). Who
-  reuses or frees a texture calls `R_FlushSpans` first. The HUD and the menu are
-  drawn at once, on the main thread.
+  thread queues surfaces to light, spans (world, brush models) and triangles
+  (models, sprites, beams). The helpers start on the world while the main thread
+  is still queueing the rest. Strips of 16 lines, each drawn in the order it was
+  queued: exactly the same picture for any number of threads (`sw_threads`).
+  Whoever reuses or frees a texture waits first (`R_FinishSpans`,
+  `R_FlushSpans`). The HUD and the menu are drawn at once, on the main thread.
+  **What jobs read must not change during the view**: hence `r_framedlights`.
+* **Slow frames explain themselves** (`platform/rpi/slow_rpi.c`): with
+  `RHL_SLOW_LOG=1`, `valve/slow-frames.txt` on the card says what each frame over
+  16.7 ms was spent on, and the averages of each map. On a PC, `RHL_FRAME_CSV`.
 * **The launcher reads the sounds, sprites, models and maps ahead** into Linux's
   cache: a line of speech is loaded when it is first said, which took a frame.
 * **Texture size follows how far a texture is stretched** (`D_MipAdjust`):
@@ -103,6 +108,12 @@ Worth offering upstream.
   `listdirectory` skips them. Test with them: they are on every Mac user's card.
 * **The Pi has no clock**: each power-on was 1970, so new saves were listed last,
   below all the old ones. The launcher starts the clock from the newest save.
+* **The main thread must not touch the save folder while it is written to**: Linux
+  makes it wait for the other thread's work in the same folder, and `CG_Settle`
+  for the whole queue. (The thumbnail asked whether it existed: 100 ms and more.)
+  `FS_SavePath` works out the names without looking.
+* **Flickering lights**: 200 to 300 surfaces to light again in one frame. Brush
+  models are cut up by the world's walls: each piece asked for the same surface.
 * **Two test runs must not share a game folder**: the level changes write the
   same `save/*.HL?` files.
 * **waf refuses a copied build folder** (it prints that it isn't configured, and

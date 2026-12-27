@@ -40,6 +40,7 @@ GNU General Public License for more details.
 #include "platform/platform.h"
 #if XASH_RPI
 #include "platform/rpi/hw/stats.h"
+#include "platform/rpi/rpi.h"
 #endif
 
 host_parm_t host;	// host parms
@@ -670,15 +671,28 @@ void Host_Frame( double time )
 	if( host.framecount == 0 )
 		Con_DPrintf( "Time to first frame: %.3f seconds\n", t1 - host.starttime );
 
+#if XASH_RPI
+	RPi_Enter( RP_INPUT );
+	Host_InputFrame ();  // input frame
+	RPi_Leave();
+	RPi_Enter( RP_COMMANDS );
+	Host_ClientBegin (); // begin client
+	RPi_Leave();
+#else // !XASH_RPI
 	Host_InputFrame ();  // input frame
 	Host_ClientBegin (); // begin client
+#endif // !XASH_RPI
 	Host_GetCommands (); // dedicated in
 #if XASH_RPI
 	// for the stats: the game's logic, then drawing and presenting
 	const double t_logic = Platform_DoubleTime();
+	RPi_Enter( RP_GAME );
 	Host_ServerFrame (); // server frame
+	RPi_Leave();
 	const double t_draw = Platform_DoubleTime();
+	RPi_Enter( RP_CLIENT );
 	Host_ClientFrame (); // client frame
+	RPi_Leave();
 	rst_add_logic( t_draw - t_logic );
 	rst_add_display( Platform_DoubleTime() - t_draw );
 #else // !XASH_RPI
@@ -1419,6 +1433,10 @@ void Host_ShutdownWithReason( const char *reason )
 	if( host.type == HOST_NORMAL && !error )
 		Host_WriteConfig();
 #endif
+
+#if XASH_RPI
+	RPi_SlowShutdown();
+#endif // XASH_RPI
 
 	SV_Shutdown( "Server shutdown\n" );
 	SV_UnloadProgs();

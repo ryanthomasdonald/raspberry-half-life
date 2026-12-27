@@ -86,6 +86,34 @@ file_t *FS_OpenReadFile( const char *filename, const char *mode, qboolean gamedi
 	return search->pfnOpenFile( search, netpath, mode, pack_ind );
 }
 
+#if XASH_RPI
+/*
+====================
+FS_SavePath
+
+Where save/NAME is on the card, without looking: while the card is written to, on
+another thread, anyone who asks something of the same folder waits, for up to a
+tenth of a second. Only the folder's own name is looked up, once
+====================
+*/
+static qboolean FS_SavePath( const char *path, char *out, size_t size )
+{
+	static char folder[MAX_SYSPATH], of[MAX_SYSPATH];
+
+	if( Q_strnicmp( path, "save/", 5 ) || !path[5] || Q_strpbrk( path + 5, "/\\" ))
+		return false;
+
+	if( Q_strcmp( of, fs_writepath->filename ))
+	{
+		if( !FS_FixFileCase( fs_writepath->dir, "save", folder, sizeof( folder ), false ))
+			return false; // not there yet
+		Q_strncpy( of, fs_writepath->filename, sizeof( of ));
+	}
+
+	return Q_snprintf( out, size, "%s/%s", folder, path + 5 ) > 0;
+}
+#endif // XASH_RPI
+
 /*
 ====================
 FS_Open
@@ -115,6 +143,8 @@ file_t *FS_Open( const char *filepath, const char *mode, qboolean gamedironly )
 
 #if XASH_RPI
 		if( CG_Scratch( filepath, real_path, sizeof( real_path )))
+			return FS_SysOpen( real_path, mode );
+		if( mode[0] == 'w' && FS_SavePath( filepath, real_path, sizeof( real_path )))
 			return FS_SysOpen( real_path, mode );
 #endif // XASH_RPI
 
@@ -1045,6 +1075,12 @@ qboolean FS_Rename( const char *oldname, const char *newname )
 		return false;
 
 #if XASH_RPI
+	// (an older save, which may not exist: that is found out by whoever does it)
+	if( FS_SavePath( oldname2, oldpath, sizeof( oldpath )) && FS_SavePath( newname2, newpath, sizeof( newpath )))
+	{
+		CG_Rename( oldpath, newpath );
+		return true;
+	}
 	CG_Settle( oldname2 );
 #endif // XASH_RPI
 
@@ -1100,6 +1136,11 @@ qboolean GAME_EXPORT FS_Delete( const char *path )
 	if( CG_Scratch( path2, real_path, sizeof( real_path )))
 	{
 		unlink( real_path );
+		return true;
+	}
+	if( FS_SavePath( path2, real_path, sizeof( real_path )))
+	{
+		CG_Delete( real_path );
 		return true;
 	}
 	CG_Settle( path2 );

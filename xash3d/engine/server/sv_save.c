@@ -15,6 +15,12 @@ GNU General Public License for more details.
 
 #include "common.h"
 #include "server.h"
+#if XASH_RPI
+#include "platform/rpi/rpi.h"
+#else // !XASH_RPI
+#define RPi_Enter( x )
+#define RPi_Leave()
+#endif // !XASH_RPI
 #include "library.h"
 #include "const.h"
 #include "render_api.h"	// decallist_t
@@ -1834,7 +1840,7 @@ static qboolean SaveGameSlot( const char *pSaveName, const char *pSaveComment )
 	}
 
 	// pending the preview image for savegame
-	Cbuf_AddTextf( "saveshot \"%s\"\n", pSaveName );
+	Cbuf_AddTextf( "wait\nsaveshot \"%s\"\n", pSaveName ); // (not in the same frame: each takes a while)
 	Con_Printf( "Saving game to %s...\n", name );
 
 	int version = SAVEGAME_VERSION;
@@ -2280,7 +2286,7 @@ qboolean SV_LoadGame( const char *pPath )
 SV_SaveGame
 ==================
 */
-qboolean SV_SaveGame( const char *pName )
+static qboolean SV_DoSaveGame( const char *pName )
 {
 	char   comment[80];
 	string savename;
@@ -2320,6 +2326,14 @@ qboolean SV_SaveGame( const char *pName )
 
 	SaveBuildComment( comment, sizeof( comment ));
 	return SaveGameSlot( savename, comment );
+}
+
+qboolean SV_SaveGame( const char *pName )
+{
+	RPi_Enter( RP_SAVING );
+	const qboolean saved = SV_DoSaveGame( pName );
+	RPi_Leave();
+	return saved;
 }
 
 static int SV_CompareFileTime( int ft1, int ft2 )

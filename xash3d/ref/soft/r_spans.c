@@ -13,22 +13,27 @@ GNU General Public License for more details.
 */
 
 /*
-Filling pixels is nine tenths of the frame. So the main thread only works out what
-is to be drawn, and queues it: the spans of the world's surfaces and of brush models
-(R_QueueSpans, R_QueueSky), and the triangles of everything else: models, sprites,
-beams, particles (R_QueueTriangle). R_FlushSpans, at the end of the view, cuts the
-screen into horizontal strips, and the main thread and its helpers take one after
-another until none are left.
+Filling pixels is nine tenths of the work. So the main thread only works out what is
+to be drawn, and queues it: surfaces whose texture has to be lit (R_QueueSurface),
+the spans of the world and of brush models (R_QueueSpans), and the triangles of
+everything else: models, sprites, beams, particles (R_QueueTriangle).
 
-Within a strip everything is drawn in the order it was queued, and no strip touches
+Once the world is queued, the helpers start on it (R_KickSpans), while the main
+thread goes on with the rest, in a second queue. At the end of the view it lends a
+hand with what is left of the first, and then all do the second (R_FlushSpans).
+
+A queue's textures are lit first, one after another by whoever is free. Then the
+screen is cut into horizontal strips, and the threads take one after another. Within
+a strip everything is drawn in the order it was queued, and no strip touches
 another's pixels: the picture is the same whatever the number of threads.
 
-The textures must stay as they are until the flush: whoever is about to reuse or free
-one calls R_FlushSpans first (D_CacheSurface, GL_DeleteTexture). In 2D (the HUD, the
-menu) triangles are drawn at once, among the pictures.
+The textures must stay as they are until they are drawn from: whoever is about to
+reuse one waits first (R_FinishSpans; GL_DeleteTexture and others flush it all). In
+2D (the HUD, the menu) triangles are drawn at once, among the pictures.
 */
 
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -74,8 +79,10 @@ typedef struct
 	short u, v, count, strip;
 } spanitem_t;
 
-static struct
+typedef struct
 {
+	surfjob_t  *jobs;
+	int        numjobs, maxjobs;
 	spancmd_t  *cmds;
 	int        numcmds, maxcmds;
 	tricmd_t   *tris;
@@ -90,8 +97,14 @@ static struct
 	// the sky, set up by the flush
 	const image_t *sky[SKYBOX_MAX_SIDES];
 
-	atomic_int next; // strip to draw
-} sp;
+	atomic_int nextjob, jobsdone; // surface to light
+	atomic_int next;              // strip to draw
+	unsigned int batch;
+} spanqueue_t;
+
+static spanqueue_t queues[2];
+static spanqueue_t *sq = &queues[0]; // being filled
+static spanqueue_t *running;         // the other one, if the helpers are at it
 
 static struct
 {
@@ -101,6 +114,7 @@ static struct
 	int             helpers;  // running
 	int             wanted;   // of them, for this job
 	unsigned int    job;
+	spanqueue_t     *work;
 	int             pending;
 	qboolean        quit;
 } pool = { .lock = PTHREAD_MUTEX_INITIALIZER, .go = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER };
@@ -399,7 +413,7 @@ static inline qboolean R_SkyPoint( const vec3_t dir, int axis, const image_t *te
 	return true;
 }
 
-static void R_DrawSkySpan( const spanitem_t *span )
+static void R_DrawSkySpan( const spanqueue_t *q, const spanitem_t *span )
 {
 	pixel_t *pdest = d_viewbuffer + r_screenwidth * span->v + span->u;
 	short   *pz = d_pzbuffer + d_zwidth * span->v + span->u;
@@ -425,7 +439,7 @@ static void R_DrawSkySpan( const spanitem_t *span )
 	{
 		const int n = Q_min( count, 16 );
 		const int axis = R_SkyboxAxisFromDir( dir );
-		const image_t *tex = sp.sky[axis];
+		const image_t *tex = q->sky[axis];
 		int s, t, s2, t2;
 
 		VectorMA( dir, (float)n, step, end );
@@ -448,7 +462,7 @@ static void R_DrawSkySpan( const spanitem_t *span )
 			{
 				const int side = R_SkyboxAxisFromDir( ray );
 
-				tex = sp.sky[side];
+				tex = q->sky[side];
 				pdest[i] = R_SkyPoint( ray, side, tex, &s, &t ) ? tex->pixels[0][( s >> 16 ) + ( t >> 16 ) * tex->width] : 0;
 				VectorAdd( ray, step, ray );
 			}
@@ -460,23 +474,31 @@ static void R_DrawSkySpan( const spanitem_t *span )
 	}
 }
 
-// strips until there are no more
-static void R_DrawStrips( void )
+// a queue's work, until there is no more
+static void R_DrawStrips( spanqueue_t *q )
 {
 	const int numstrips = ( vid.height + ( 1 << STRIP_SHIFT ) - 1 ) >> STRIP_SHIFT;
-	int strip;
+	int job, strip;
 
-	while(( strip = atomic_fetch_add( &sp.next, 1 )) < numstrips )
+	while(( job = atomic_fetch_add( &q->nextjob, 1 )) < q->numjobs )
 	{
-		const spanitem_t *end = &sp.sorted[sp.first[strip + 1]];
+		R_BuildSurface( &q->jobs[job] );
+		atomic_fetch_add( &q->jobsdone, 1 );
+	}
+	while( atomic_load( &q->jobsdone ) < q->numjobs ) // (the others' last ones: some microseconds)
+		sched_yield();
 
-		for( const spanitem_t *r = &sp.sorted[sp.first[strip]]; r < end; r++ )
+	while(( strip = atomic_fetch_add( &q->next, 1 )) < numstrips )
+	{
+		const spanitem_t *end = &q->sorted[q->first[strip + 1]];
+
+		for( const spanitem_t *r = &q->sorted[q->first[strip]]; r < end; r++ )
 		{
 			if( r->count < 0 )
-				R_DrawTriangleLines( &sp.tris[r->cmd], strip << STRIP_SHIFT, ( strip + 1 ) << STRIP_SHIFT );
-			else if( sp.cmds[r->cmd].style == SPAN_SKY )
-				R_DrawSkySpan( r );
-			else R_DrawTexturedSpan( &sp.cmds[r->cmd], r );
+				R_DrawTriangleLines( &q->tris[r->cmd], strip << STRIP_SHIFT, ( strip + 1 ) << STRIP_SHIFT );
+			else if( q->cmds[r->cmd].style == SPAN_SKY )
+				R_DrawSkySpan( q, r );
+			else R_DrawTexturedSpan( &q->cmds[r->cmd], r );
 		}
 	}
 }
@@ -497,9 +519,10 @@ static void *R_SpanThread( void *arg )
 		if( pool.quit )
 			break;
 		seen = pool.job;
+		spanqueue_t *q = pool.work;
 		pthread_mutex_unlock( &pool.lock );
 
-		R_DrawStrips();
+		R_DrawStrips( q );
 
 		pthread_mutex_lock( &pool.lock );
 		if( --pool.pending == 0 )
@@ -537,47 +560,52 @@ void R_ShutdownSpans( void )
 
 	pool.helpers = 0;
 	pool.quit = false;
-	free( sp.cmds );
-	free( sp.tris );
-	free( sp.sorted );
-	free( sp.queue );
-	memset( &sp, 0, sizeof( sp ));
+	for( int i = 0; i < 2; i++ )
+	{
+		free( queues[i].jobs );
+		free( queues[i].cmds );
+		free( queues[i].tris );
+		free( queues[i].sorted );
+		free( queues[i].queue );
+	}
+	memset( queues, 0, sizeof( queues ));
+	running = NULL;
 }
 
-/*
-==============
-R_FlushSpans
+unsigned int r_spanbatch = 1; // the number of the queue being filled
+EXPORT double r_drawing_seconds; // the main thread's in here, for the engine's account (slow_rpi.c)
 
-Draw everything queued
-==============
-*/
-unsigned int r_spanbatch = 1; // counts the flushes (see D_CacheSurface)
-
-void R_FlushSpans( void )
+static void R_EmptyQueue( spanqueue_t *q )
 {
-	if( !sp.numqueued )
-	{
-		R_DiscardSpans();
-		return;
-	}
+	q->numqueued = q->numcmds = q->numtris = q->numjobs = 0;
+	memset( q->count, 0, sizeof( q->count ));
+}
+
+// the helpers start on the queue being filled, and the other one is filled from now on
+static void R_StartSpans( void )
+{
+	spanqueue_t *q = sq;
 
 	// sort by strip, each strip's in the order they came
 	int at[MAX_STRIPS], total = 0;
 
 	for( int i = 0; i < MAX_STRIPS; i++ )
 	{
-		at[i] = sp.first[i] = total;
-		total += sp.count[i];
+		at[i] = q->first[i] = total;
+		total += q->count[i];
 	}
-	sp.first[MAX_STRIPS] = total;
+	q->first[MAX_STRIPS] = total;
 
-	for( int i = 0; i < sp.numqueued; i++ )
-		sp.sorted[at[sp.queue[i].strip]++] = sp.queue[i];
+	for( int i = 0; i < q->numqueued; i++ )
+		q->sorted[at[q->queue[i].strip]++] = q->queue[i];
 
 	for( int i = 0; i < SKYBOX_MAX_SIDES; i++ )
-		sp.sky[i] = tr.skyboxTextures[r_skyTexOrder[i]] ? R_GetTexture( tr.skyboxTextures[r_skyTexOrder[i]] ) : NULL;
+		q->sky[i] = tr.skyboxTextures[r_skyTexOrder[i]] ? R_GetTexture( tr.skyboxTextures[r_skyTexOrder[i]] ) : NULL;
 
-	atomic_store( &sp.next, 0 );
+	atomic_store( &q->next, 0 );
+	atomic_store( &q->nextjob, 0 );
+	atomic_store( &q->jobsdone, 0 );
+	q->batch = r_spanbatch++;
 
 	const int helpers = R_SpanHelpers();
 
@@ -589,27 +617,97 @@ void R_FlushSpans( void )
 		pool.helpers++;
 	}
 	pool.wanted = pool.pending = Q_min( helpers, pool.helpers );
+	pool.work = q;
 	pool.job++;
 	if( pool.wanted )
 		pthread_cond_broadcast( &pool.go );
 	pthread_mutex_unlock( &pool.lock );
 
-	R_DrawStrips();
+	running = q;
+	sq = &queues[q == &queues[0]];
+	R_EmptyQueue( sq );
+}
+
+// help with it until it is done
+static void R_EndSpans( void )
+{
+	if( !running )
+		return;
+
+	R_DrawStrips( running );
 
 	pthread_mutex_lock( &pool.lock );
 	while( pool.pending > 0 )
 		pthread_cond_wait( &pool.done, &pool.lock );
 	pthread_mutex_unlock( &pool.lock );
 
-	R_DiscardSpans();
-	r_spanbatch++;
+	R_EmptyQueue( running );
+	running = NULL;
 }
 
-// forget what is queued (at the end; or an error got in the way of drawing it)
+/*
+==============
+R_KickSpans
+
+What is queued so far can be started on, if there is anyone to
+==============
+*/
+void R_KickSpans( void )
+{
+	if( R_SpanHelpers() == 0 || ( !sq->numqueued && !sq->numjobs ))
+		return;
+
+	const double started = gEngfuncs.pfnTime();
+
+	R_EndSpans();
+	R_StartSpans();
+	r_drawing_seconds += gEngfuncs.pfnTime() - started;
+}
+
+/*
+==============
+R_FlushSpans
+
+Draw everything queued
+==============
+*/
+void R_FlushSpans( void )
+{
+	if( !running && !sq->numqueued && !sq->numjobs )
+		return;
+
+	const double started = gEngfuncs.pfnTime();
+
+	R_EndSpans();
+	if( sq->numqueued || sq->numjobs )
+	{
+		R_StartSpans();
+		R_EndSpans();
+	}
+	r_drawing_seconds += gEngfuncs.pfnTime() - started;
+}
+
+// wait until nothing of this number is left to draw
+void R_FinishSpans( unsigned int batch )
+{
+	if( batch == r_spanbatch )
+		R_FlushSpans();
+	else if( running && batch == running->batch )
+	{
+		const double started = gEngfuncs.pfnTime();
+
+		R_EndSpans();
+		r_drawing_seconds += gEngfuncs.pfnTime() - started;
+	}
+}
+
+// forget what is queued: an error got in the way of drawing it
 void R_DiscardSpans( void )
 {
-	sp.numqueued = sp.numcmds = sp.numtris = 0;
-	memset( sp.count, 0, sizeof( sp.count ));
+	R_EndSpans();
+	if( sq->numjobs ) // surfaces marked as lit, but they aren't
+		D_FlushCaches();
+	R_EmptyQueue( sq );
 }
 
 static void *R_Grow( void *p, int *max, int least, size_t size )
@@ -622,28 +720,35 @@ static void *R_Grow( void *p, int *max, int least, size_t size )
 	return p;
 }
 
+surfjob_t *R_QueueSurface( void )
+{
+	if( sq->numjobs == sq->maxjobs )
+		sq->jobs = R_Grow( sq->jobs, &sq->maxjobs, 512, sizeof( *sq->jobs ));
+	return &sq->jobs[sq->numjobs++];
+}
+
 static inline void R_QueueItem( int cmd, int u, int v, int count, int strip )
 {
-	if( sp.numqueued == sp.maxqueued )
+	if( sq->numqueued == sq->maxqueued )
 	{
-		int max = sp.maxqueued;
+		int max = sq->maxqueued;
 
-		sp.sorted = R_Grow( sp.sorted, &max, 32768, sizeof( *sp.sorted ));
-		sp.queue = R_Grow( sp.queue, &sp.maxqueued, 32768, sizeof( *sp.queue ));
+		sq->sorted = R_Grow( sq->sorted, &max, 32768, sizeof( *sq->sorted ));
+		sq->queue = R_Grow( sq->queue, &sq->maxqueued, 32768, sizeof( *sq->queue ));
 	}
 
-	sp.queue[sp.numqueued++] = (spanitem_t){ .cmd = cmd, .u = u, .v = v, .count = count, .strip = strip };
-	sp.count[strip]++;
+	sq->queue[sq->numqueued++] = (spanitem_t){ .cmd = cmd, .u = u, .v = v, .count = count, .strip = strip };
+	sq->count[strip]++;
 }
 
 // a surface, with the texture (cacheblock) and the gradients now set up
 void R_QueueSpans( const espan_t *spans, span_style_t style, int alpha, int height )
 {
-	if( sp.numcmds == sp.maxcmds )
-		sp.cmds = R_Grow( sp.cmds, &sp.maxcmds, 2048, sizeof( *sp.cmds ));
+	if( sq->numcmds == sq->maxcmds )
+		sq->cmds = R_Grow( sq->cmds, &sq->maxcmds, 2048, sizeof( *sq->cmds ));
 
-	const int n = sp.numcmds++;
-	spancmd_t *c = &sp.cmds[n];
+	const int n = sq->numcmds++;
+	spancmd_t *c = &sq->cmds[n];
 
 	c->style = style;
 	if( style != SPAN_SKY )
@@ -696,9 +801,9 @@ void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalver
 
 	if( !vid.is2d )
 	{
-		if( sp.numtris == sp.maxtris )
-			sp.tris = R_Grow( sp.tris, &sp.maxtris, 4096, sizeof( *sp.tris ));
-		t = &sp.tris[sp.numtris];
+		if( sq->numtris == sq->maxtris )
+			sq->tris = R_Grow( sq->tris, &sq->maxtris, 4096, sizeof( *sq->tris ));
+		t = &sq->tris[sq->numtris];
 	}
 
 	// from the top
@@ -756,6 +861,6 @@ void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalver
 	const int first = Q_max( t->v[0], 0 ), last = Q_min( t->v[2], vid.height ) - 1;
 
 	for( int strip = first >> STRIP_SHIFT; strip <= last >> STRIP_SHIFT && first <= last; strip++ )
-		R_QueueItem( sp.numtris, 0, 0, -1, strip );
-	sp.numtris++;
+		R_QueueItem( sq->numtris, 0, 0, -1, strip );
+	sq->numtris++;
 }

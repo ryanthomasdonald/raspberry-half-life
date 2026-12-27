@@ -329,8 +329,13 @@ void *COM_LoadLibrary( const char *dllname, int build_ordinals_table, qboolean d
 	return pHandle;
 }
 
+// what dladdr said: it goes through all of a library's symbols, and each savegame asks
+// for the names of the same few functions again and again
+static struct { const void *function; const char *name; } known_names[1024];
+
 void COM_FreeLibrary( void *hInstance )
 {
+	memset( known_names, 0, sizeof( known_names ));
 #ifdef Platform_POSIX_FreeLibrary
 	Platform_POSIX_FreeLibrary( hInstance );
 #else
@@ -360,11 +365,20 @@ void *COM_FunctionFromName( void *hInstance, const char *pName )
 
 const char *COM_NameForFunction( void *hInstance, void *function )
 {
+	const uint slot = ( (uintptr_t)function >> 2 ) % ARRAYSIZE( known_names );
+
+	if( function && known_names[slot].function == function )
+		return COM_GetPlatformNeutralName( known_names[slot].name );
+
 	// NOTE: dladdr() is a glibc extension
 	Dl_info info = {0};
 	int ret = dladdr( (void*)function, &info );
 	if( ret && info.dli_sname )
+	{
+		known_names[slot].function = function;
+		known_names[slot].name = info.dli_sname;
 		return COM_GetPlatformNeutralName( info.dli_sname );
+	}
 
 #ifdef XASH_ALLOW_SAVERESTORE_OFFSETS
 	return COM_OffsetNameForFunction( function );

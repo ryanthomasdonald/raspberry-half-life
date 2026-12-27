@@ -24,6 +24,12 @@ GNU General Public License for more details.
 
 #include <errno.h>
 #include "common.h"
+#if XASH_RPI
+#include "platform/rpi/rpi.h"
+#else // !XASH_RPI
+#define RPi_Enter( x )
+#define RPi_Leave()
+#endif // !XASH_RPI
 #include "library.h"
 #include "platform/platform.h"
 
@@ -260,6 +266,9 @@ static qboolean FS_LoadProgs( void )
 		return false;
 	}
 
+#if XASH_RPI
+	RPi_TimeFiles( &g_fsapi );
+#endif // XASH_RPI
 	Con_DPrintf( "%s: filesystem_stdio successfully loaded\n", __func__ );
 	return true;
 }

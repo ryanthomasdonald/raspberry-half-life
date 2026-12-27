@@ -266,7 +266,9 @@ void SW_UnlockBuffer( void )
 	if( cls.state != ca_active && cls.state != ca_disconnected )
 		rst_loading();
 
+	RPi_Enter( RP_SCALING );
 	rv_present( vid_rpi.frame );
+	RPi_Leave();
 	rst_frame();
 	vid_rpi.shown++;
 }
@@ -316,10 +318,12 @@ vertical blank and is shown at the next one
 */
 void RPi_BeginFrame( void )
 {
+	RPi_SlowFrameEnd();
 	RPi_TestCommands();
 
 	if( vid_rpi.up )
 		rv_wait_ready();
+	RPi_SlowFrameStart();
 }
 
 // the simple stats, in the game's own font (called after everything else is drawn)

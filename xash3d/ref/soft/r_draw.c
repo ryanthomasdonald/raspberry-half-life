@@ -225,6 +225,7 @@ R_Set2DMode
 */
 void GAME_EXPORT R_Set2DMode( qboolean enable )
 {
+	tri_color_valid = false;
 	vid.color = COLOR_WHITE;
 	memset( vid.rgba, 255, sizeof( vid.rgba ));
 	vid.is2d = enable;

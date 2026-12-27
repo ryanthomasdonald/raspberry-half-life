@@ -1076,6 +1076,7 @@ static void D_SolidSurf( surf_t *s )
 
 	if( sw_texfilt.value == 1.0f )
 	{
+		R_FlushSpans(); // drawn from right now
 		D_DrawSpans16( s->spans );
 		D_DrawZSpans( s->spans );
 	}
