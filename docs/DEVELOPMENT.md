@@ -31,16 +31,23 @@ and water eight pixels at a time, and menus and HUD on all cores: the menus are 
 drawing. Where the main thread was says that it waits for its pixels: a strip of the
 screen with its depth is 120 KB, the cache 32. And 2.3 ms of a slow frame of lightning
 went into looking up the light on pieces of debris. Update 16 looks that up every 50 ms
-(`R_KnownLight`), and tried overlapping triangles in tiles. They make no difference (7.3
-to 7.4 ns a pixel on a Pi 4, in each of three ways). Nor does it help to cut the long
-chain of instructions of eight pixels in two (update 17: walls 14.5 ns a pixel the old way,
-15.9 the new). A wall's pixel takes 22 cycles, five times what its instructions need: 16
-bytes of memory traffic (texture 4, picture 4 in and 4 out, depth 2 and 2) at 14.5 ns
-for each of four cores are 4.4 GB/s, about what a Pi 4 has. Update 18 (not yet tried on a
-Pi) halves that: the depth of the world is only worked out where something comes in front
-(`R_WorldDepth`), and lines that will be drawn all over aren't fetched first
-(`R_ClaimLine`). `slow-frames.txt` has it by the processor's own counters: cycles,
-instructions, and bytes of memory for each pixel, for both ways.
+(`R_KnownLight`). Updates 16 to 18 timed ways to draw against each other, frame by frame
+(ns for each pixel, 1280x800, a Pi 4):
+
+| Tried | Before | After | |
+|---|---|---|---|
+| Overlapping triangles in tiles of 512, 256 | 7.28 | 7.41, 7.43 | dropped |
+| Walls: first the places of the texels, then the pixels | 14.50 | 15.85 | dropped |
+| Walls: depth only where something comes in front, lines claimed with `dc zva` | 14.64 | 17.10 | dropped |
+| Big beams: first the texels, then the light (`R_FetchRow`, `R_ShineRow`) | 8.21 | 7.20 | **kept** |
+| Other triangles: the same | 21.61 | 22.14 | dropped |
+
+By the processor's counters a pixel of wall takes 21 cycles for 10 instructions, and moves
+10 bytes from and to memory. The third of these moved 9, not half as much as hoped: the
+A72 doesn't fetch what is written over in a row anyway. So it waits, but not for more
+bandwidth. Not tried: asking for the texels of the lines to come early (`prfm`). Counting
+isn't free: update 18 was slower as a whole (1.3% of the frames too slow, 0.9% before), and
+update 19 has none of it, only the winners.
 
 A trap: copies of `build-arm` keep the path of the original, and never rebuild. Give
 `scripts/arm-run.sh` a new `RHL_ARM_BUILD` instead.
@@ -170,6 +177,8 @@ Then: Opposing Force and Blue Shift.
   froze (`R_ClearDecals`: walls kept their lists of marks, whose entries were reused).
 * Pictures drawn in normal mode kept their transparent parts, which OpenGL doesn't: the
   loading screen had holes where it is black.
+* The loading picture is made for 4:3, was drawn as wide as the screen, and hung from its
+  lower edge: on wide screens Gordon had no head (`Con_DrawLoadingPicture`).
 * The quit signal (SIGTERM) could land on a helper thread, which then hung quitting.
 * Most of a conveyor belt was lit with the light of whichever surface was drawn
   before it.

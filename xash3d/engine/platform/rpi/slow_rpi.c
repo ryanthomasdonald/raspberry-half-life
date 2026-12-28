@@ -83,7 +83,6 @@ static struct
 	double   written;
 	FILE     *csv;
 	double   *ref_drawing; // libref_soft's own account
-	uint64_t *ref_tryout, tryout[3][2][6]; // and its try-outs, old and new way: see r_spans.c
 	double   last_drawing;
 } sl;
 
@@ -351,23 +350,6 @@ static void SL_Write( void )
 		if( line->more )
 			FS_Printf( f, "%-22s         ... and %u more like it, the slowest %.1f\n", "", line->more, line->worst * 1e3 );
 	}
-	for( int i = 0; i < ARRAYSIZE( sl.tryout ); i++ )
-	{
-		static const char *const what[ARRAYSIZE( sl.tryout )] = { "Walls", "Beams", "Triangles" };
-
-		if( !sl.tryout[i][0][1] || !sl.tryout[i][1][1] )
-			continue;
-		if( i == 0 )
-			FS_Printf( f, "\nFor each pixel, the old way and the new:\n" );
-		for( int way = 0; way < 2; way++ )
-		{
-			const uint64_t *v = sl.tryout[i][way];
-			const double pixels = v[1];
-
-			FS_Printf( f, "%-10s%s: %6.2f ns, %5.1f cycles, %5.1f instructions; memory: %5.1f bytes in, %5.1f out (%.0f million pixels)\n", what[i],
-				way ? "new" : "old", v[0] / pixels, v[2] / pixels, v[3] / pixels, v[4] * 64 / pixels, v[5] * 64 / pixels, pixels / 1e6 );
-		}
-	}
 	PR_Write( f );
 	FS_Close( f );
 }
@@ -381,14 +363,7 @@ static void SL_FrameDone( double now )
 
 	// the drawing on all cores is timed by the renderer
 	if( !sl.ref_drawing && ref.hInstance )
-	{
 		sl.ref_drawing = COM_GetProcAddress( ref.hInstance, "r_drawing_seconds" );
-		sl.ref_tryout = COM_GetProcAddress( ref.hInstance, "r_tryout" );
-		if( sl.ref_tryout && !sl.csv )
-			sl.ref_tryout[ARRAYSIZE( sl.tryout ) * 2 * 6] = 1; // go on
-	}
-	if( sl.ref_tryout )
-		memcpy( sl.tryout, sl.ref_tryout, sizeof( sl.tryout )); // (gone with the library when the file is written last)
 	if( sl.ref_drawing )
 	{
 		const double drawing = *sl.ref_drawing - sl.last_drawing;
@@ -546,7 +521,6 @@ void RPi_SlowFrameStart( void )
 void RPi_SlowShutdown( void )
 {
 	sl.ref_drawing = NULL;
-	sl.ref_tryout = NULL;
 	PR_Stop();
 	if( sl.on == 1 && sl.nummaps )
 		SL_Write();

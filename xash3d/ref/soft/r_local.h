@@ -1054,7 +1054,6 @@ void R_InitCaches( void );
 void R_BlitScreen( void );
 void R_KeepPicture( void );
 void R_FinishPictures( void );
-void R_NoWorldDepth( void );
 void R_FreeSmallPicture( image_t *pic );
 extern uint r_smalltexels;
 qboolean R_InitBlit( qboolean gl );

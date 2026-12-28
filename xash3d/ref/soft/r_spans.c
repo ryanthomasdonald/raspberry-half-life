@@ -36,10 +36,6 @@ reuse one waits first (R_FinishSpans; GL_DeleteTexture and others flush it all).
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdlib.h>
-#if defined( __linux__ ) && defined( __aarch64__ )
-#include <linux/perf_event.h>
-#include <sys/syscall.h>
-#endif
 #include <unistd.h>
 #ifdef __ARM_NEON
 #include <arm_neon.h>
@@ -120,12 +116,6 @@ static struct
 	const scanspans_t *bands[MAX_WORLD];
 	int      numbands, stripseach, numsurfs;
 	qboolean open;
-
-	// for R_WorldDepth
-	qboolean lean;
-	struct { float ziorigin, zistepu, zistepv; enum { DEPTH_NONE, DEPTH_PLANE, DEPTH_SKY } kind; } *depths; // of the surfaces
-	int      maxdepths;
-	struct { short from, to; } known[MAX_STRIPS]; // in each strip, the columns whose depth is there
 } world;
 
 static void R_AttachWorld( spanqueue_t *q );
@@ -172,13 +162,13 @@ static inline __attribute__(( always_inline )) void R_SpanPixel( pixel_t *pdest,
 	}
 }
 
-// skip: the first pixels, which don't need it
-static void R_PlaneDepth( float ziorigin, float zistepu, float zistepv, const spanitem_t *span, int skip, int count )
+static void R_SpanDepth( const spancmd_t *c, const spanitem_t *span )
 {
-	short       *pz = d_pzbuffer + d_zwidth * span->v + span->u + skip;
-	const float zi = ziorigin + (float)span->v * zistepv + (float)span->u * zistepu;
-	const int   izistep = (int)( zistepu * 0x8000 * 0x10000 );
-	const uint  izi = (int)( zi * 0x8000 * 0x10000 ) + (uint)skip * izistep;
+	short       *pz = d_pzbuffer + d_zwidth * span->v + span->u;
+	const float zi = c->ziorigin + (float)span->v * c->zistepv + (float)span->u * c->zistepu;
+	const int   izistep = (int)( c->zistepu * 0x8000 * 0x10000 );
+	const uint  izi = (int)( zi * 0x8000 * 0x10000 );
+	const int   count = span->count;
 	int         i = 0;
 
 	// eight at a time: the upper half of each
@@ -196,11 +186,6 @@ static void R_PlaneDepth( float ziorigin, float zistepu, float zistepv, const sp
 	}
 	for( ; i < count; i++ )
 		pz[i] = (int)( izi + (uint)i * izistep ) >> 16;
-}
-
-static void R_SpanDepth( const spancmd_t *c, const spanitem_t *span )
-{
-	R_PlaneDepth( c->ziorigin, c->zistepu, c->zistepv, span, 0, span->count );
 }
 
 static const int filter[2][2][2] = { { { 16384, 0 }, { 49152, 32768 } }, { { 32768, 49152 }, { 0, 16384 } } };
@@ -575,29 +560,32 @@ static inline __attribute__(( always_inline )) void R_WaterStyle( const spancmd_
 
 static void R_DrawFlatSpan( const spancmd_t *c, const spanitem_t *span )
 {
-	pixel_t *pdest = d_viewbuffer + r_screenwidth * span->v + span->u;
+	pixel_t   *pdest = d_viewbuffer + r_screenwidth * span->v + span->u;
+	short     *pz = d_pzbuffer + d_zwidth * span->v + span->u;
+	const int izistep = (int)( c->zistepu * 0x8000 * 0x10000 );
+	uint      izi = (int)(( c->ziorigin + (float)span->v * c->zistepv + (float)span->u * c->zistepu ) * 0x8000 * 0x10000 );
 
-	for( int i = 0; i < span->count; i++ )
+	for( int i = 0; i < span->count; i++, izi += izistep )
+	{
 		pdest[i] = c->color;
+		pz[i] = (int)izi >> 16;
+	}
 }
 
-// depth: for what is drawn over it. Not for the world: see R_WorldDepth
-static void R_DrawSurfaceSpan( const spancmd_t *c, const spanitem_t *span, qboolean depth )
+static void R_DrawSurfaceSpan( const spancmd_t *c, const spanitem_t *span )
 {
-	if( depth && ( c->style == SPAN_SOLID || c->style == SPAN_FILTERED || c->style == SPAN_TURB || c->style == SPAN_FLAT ))
-		R_SpanDepth( c, span );
-
 	switch( c->style )
 	{
 	case SPAN_SOLID:
+		R_SpanDepth( c, span );
 		R_SolidSpan( c, span );
 		break;
-	case SPAN_FILTERED: R_SpanStyle( c, span, SPAN_FILTERED ); break;
+	case SPAN_FILTERED: R_SpanDepth( c, span ); R_SpanStyle( c, span, SPAN_FILTERED ); break;
 	case SPAN_FLAT: R_DrawFlatSpan( c, span ); break;
 	case SPAN_ALPHA: R_SpanStyle( c, span, SPAN_ALPHA ); break;
 	case SPAN_BLEND: R_SpanStyle( c, span, SPAN_BLEND ); break;
 	case SPAN_ADD: R_SpanStyle( c, span, SPAN_ADD ); break;
-	case SPAN_TURB: R_WaterStyle( c, span, false ); break;
+	case SPAN_TURB: R_SpanDepth( c, span ); R_WaterStyle( c, span, false ); break;
 	case SPAN_TURB_BLEND: R_WaterStyle( c, span, true ); break;
 	case SPAN_SKY: break;
 	}
@@ -1015,7 +1003,6 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 			const pixel_t *skin = c->skin;
 			const uint4 along = { 0, 1, 2, 3 };
 			uint4 zi4 = zi + zstep * along, light4[3], lightstep[3];
-			pixel_t texels[FETCH_PIXELS];
 
 			for( int j = 0; j < 3; j++ )
 			{
@@ -1029,13 +1016,7 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 			{
 				uint4 texel = { 0 }; // (nothing there: not drawn)
 
-				if( apart )
-				{
-					if( !( i % FETCH_PIXELS ))
-						R_FetchRow( texels, skin, width, s + i * sstep, t + i * tstep, sstep, tstep, Q_min( count - i, FETCH_PIXELS ));
-					memcpy( &texel, &texels[i % FETCH_PIXELS], sizeof( texel ));
-				}
-				else if( likely( i + 4 <= count ))
+				if( likely( i + 4 <= count ))
 				{
 					for( int j = 0; j < 4; j++, s += sstep, t += tstep )
 						texel[j] = skin[( s >> 16 ) + ( t >> 16 ) * width];
@@ -1049,11 +1030,6 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 			}
 			light += i * lstep;
 			zi += i * zstep;
-			if( apart )
-			{
-				s += Q_min( i, count ) * sstep;
-				t += Q_min( i, count ) * tstep;
-			}
 		}
 
 		for( ; i < count; i++, s += c->sstepx, t += c->tstepx, light += c->lstepx, zi += c->zstepx )
@@ -1105,17 +1081,28 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 	}
 }
 
-static void R_DrawTriangleLines( const tricmd_t *c, int first, int last, qboolean apart )
+static void R_DrawTriangleLines( const tricmd_t *c, int first, int last )
 {
 	switch( c->style )
 	{
-	case TRI_FILL: R_TriangleStyle( c, first, last, apart, TRI_FILL ); break;
-	case TRI_BLENDED: R_TriangleStyle( c, first, last, apart, TRI_BLENDED ); break;
-	case TRI_TEXTURE_BLENDED: R_TriangleStyle( c, first, last, apart, TRI_TEXTURE_BLENDED ); break;
-	case TRI_ADDITIVE: R_TriangleStyle( c, first, last, apart, TRI_ADDITIVE ); break;
-	case TRI_TEXTURE_ADDITIVE: R_TriangleStyle( c, first, last, apart, TRI_TEXTURE_ADDITIVE ); break;
-	case TRI_GLOW: R_TriangleStyle( c, first, last, apart, TRI_GLOW ); break;
-	case TRI_ENTITY_BLENDED: R_TriangleStyle( c, first, last, apart, TRI_ENTITY_BLENDED ); break;
+	case TRI_FILL: R_TriangleStyle( c, first, last, false, TRI_FILL ); break;
+	case TRI_BLENDED: R_TriangleStyle( c, first, last, false, TRI_BLENDED ); break;
+	case TRI_TEXTURE_BLENDED: R_TriangleStyle( c, first, last, false, TRI_TEXTURE_BLENDED ); break;
+	case TRI_ADDITIVE:
+	{
+		// a beam's texels are fetched first and lit after that: on a Pi 4 7.2 ns a pixel, not
+		// 8.2. For small triangles it isn't worth it
+		const int lines = Q_min( last, c->v[2] ) - Q_max( first, c->v[0] );
+		const int width = Q_max( c->u[0], Q_max( c->u[1], c->u[2] )) - Q_min( c->u[0], Q_min( c->u[1], c->u[2] ));
+
+		if( lines * width > 1000 )
+			R_TriangleStyle( c, first, last, true, TRI_ADDITIVE );
+		else R_TriangleStyle( c, first, last, false, TRI_ADDITIVE );
+		break;
+	}
+	case TRI_TEXTURE_ADDITIVE: R_TriangleStyle( c, first, last, false, TRI_TEXTURE_ADDITIVE ); break;
+	case TRI_GLOW: R_TriangleStyle( c, first, last, false, TRI_GLOW ); break;
+	case TRI_ENTITY_BLENDED: R_TriangleStyle( c, first, last, false, TRI_ENTITY_BLENDED ); break;
 	}
 }
 
@@ -1193,20 +1180,16 @@ static inline int R_SkySide( const spanqueue_t *q, const vec3_t line, int u )
 	return R_SkyboxAxisFromDir( ray );
 }
 
-static void R_SkyDepth( const spanitem_t *span, int skip, int count )
-{
-	short       *pz = d_pzbuffer + d_zwidth * span->v + span->u + skip;
-	const short far = (int)( -0.9f * 0x8000 * 0x10000 ) >> 16; // farther than everything (as D_BackgroundSurf)
-
-	for( int i = 0; i < count; i++ )
-		pz[i] = far;
-}
-
 static void R_DrawSkySpan( const spanqueue_t *q, const spanitem_t *span )
 {
+	short       *pz = d_pzbuffer + d_zwidth * span->v + span->u;
+	const short far = (int)( -0.9f * 0x8000 * 0x10000 ) >> 16; // farther than everything (as D_BackgroundSurf)
 	const int   count = span->count;
 	spanitem_t  part = *span;
 	vec3_t      line;
+
+	for( int i = 0; i < count; i++ )
+		pz[i] = far;
 
 	VectorMA( q->skyorigin, (float)span->v, q->skystepv, line );
 	for( int left = count; left > 0; left -= part.count, part.u += part.count )
@@ -1233,280 +1216,14 @@ static void R_DrawSkySpan( const spanqueue_t *q, const spanitem_t *span )
 	}
 }
 
-/*
-==============
-What is best on a Pi a PC can't say: it is being measured. Even and odd frames draw in two
-ways, and slow-frames.txt has what a pixel took of each: time, and by the processor's own
-counters instructions, and the 64 bytes it fetched from memory or wrote back at a time.
-Without that log: the new way
-==============
-*/
-enum { TRY_WALLS, TRY_BEAMS, TRY_TRIANGLES, TRY_COUNT };
-enum { TRY_NANOSECONDS, TRY_PIXELS, TRY_CYCLES, TRY_INSTRUCTIONS, TRY_FETCHED, TRY_WRITTEN, TRY_VALUES };
-
-EXPORT struct { _Atomic uint64_t sum[TRY_COUNT][2][TRY_VALUES], on; } r_tryout; // (slow_rpi.c)
-
-typedef struct { double time; uint64_t counted[4]; } trystart_t;
-
-static int R_TryoutWay( void )
-{
-	return r_tryout.on ? tr.realframecount & 1 : 1;
-}
-
-// this thread's counters: cycles, instructions, L2 refills, L2 write-backs
-static void R_ReadCounters( uint64_t counted[4] )
-{
-	memset( counted, 0, sizeof( uint64_t[4] ));
-#if defined( __linux__ ) && defined( __aarch64__ )
-	static __thread int counters; // 0: not opened yet, -1: there are none
-
-	if( !counters )
-	{
-		static const struct { uint type; uint64_t config; } events[4] = {
-			{ PERF_TYPE_HARDWARE, PERF_COUNT_HW_CPU_CYCLES }, { PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS },
-			{ PERF_TYPE_RAW, 0x17 }, { PERF_TYPE_RAW, 0x18 } };
-
-		counters = -1;
-		for( int i = 0; i < 4; i++ )
-		{
-			struct perf_event_attr attr = { .size = sizeof( attr ), .type = events[i].type, .config = events[i].config,
-				.read_format = PERF_FORMAT_GROUP, .exclude_kernel = 1, .exclude_hv = 1 };
-			const int fd = syscall( SYS_perf_event_open, &attr, 0, -1, counters, PERF_FLAG_FD_CLOEXEC );
-
-			if( fd < 0 )
-			{
-				if( i == 0 )
-					return;
-				break;
-			}
-			if( i == 0 )
-				counters = fd;
-		}
-	}
-	if( counters > 0 )
-	{
-		uint64_t got[5] = { 0 };
-
-		if( read( counters, got, sizeof( got )) > (ssize_t)sizeof( got[0] ))
-			memcpy( counted, &got[1], sizeof( uint64_t[4] ));
-	}
-#endif
-}
-
-static trystart_t R_StartTryout( void )
-{
-	trystart_t start = { 0 };
-
-	if( r_tryout.on )
-	{
-		R_ReadCounters( start.counted );
-		start.time = gEngfuncs.pfnTime();
-	}
-	return start;
-}
-
-static void R_EndTryout( int what, int way, const trystart_t *start, uint64_t pixels )
-{
-	uint64_t now[4];
-
-	if( !r_tryout.on )
-		return;
-
-	const double time = gEngfuncs.pfnTime();
-
-	R_ReadCounters( now );
-	atomic_fetch_add( &r_tryout.sum[what][way][TRY_NANOSECONDS], (uint64_t)(( time - start->time ) * 1e9 ));
-	atomic_fetch_add( &r_tryout.sum[what][way][TRY_PIXELS], pixels );
-	for( int i = 0; i < 4; i++ )
-		atomic_fetch_add( &r_tryout.sum[what][way][TRY_CYCLES + i], now[i] - start->counted[i] );
-}
-
-/*
-==============
-R_ClaimLine
-
-All of this line is about to be drawn. The processor would fetch each 64 bytes of it from
-memory first, to put four or eight of them in: this tells it that nothing of what is there
-is wanted. (It zeroes them, in the cache.) A quarter of all that a frame of walls moves
-==============
-*/
-static void R_ClaimLine( pixel_t *line, int count )
-{
-#ifdef __aarch64__
-	static int size; // -1: not here
-
-	if( !size )
-	{
-		uint64_t id;
-
-		__asm__( "mrs %0, dczid_el0" : "=r"( id ));
-		size = ( id & 0x1F ) == 4 ? 64 : -1;
-	}
-	if( size < 0 )
-		return;
-
-	const uintptr_t end = (uintptr_t)( line + count ) & ~(uintptr_t)63;
-
-	for( uintptr_t at = ((uintptr_t)line + 63 ) & ~(uintptr_t)63; at < end; at += 64 )
-		__asm__ volatile( "dc zva, %0" : : "r"( at ) : "memory" );
-#endif
-}
-
-/*
-==============
-R_WorldDepth
-
-How far away the world is, where that is about to be asked: behind models, sprites, glass
-and beams. For a whole screen of walls it is two megabytes a frame, that most of the time
-nobody looks at
-==============
-*/
-static void R_WorldDepthPart( int strip, int from, int to )
-{
-	const int band = world.numbands ? ( strip - ( world.bands[0]->first >> STRIP_SHIFT )) / world.stripseach : -1;
-
-	if( from >= to || band < 0 || band >= world.numbands )
-		return;
-
-	const scanspans_t *w = world.bands[band];
-
-	for( const spanitem_t *r = &w->items[w->strips[strip]], *end = &w->items[w->strips[strip + 1]]; r < end; r++ )
-	{
-		const int left = Q_max( from, r->u ), right = Q_min( to, r->u + r->count );
-
-		if( left >= right || r->cmd >= world.numsurfs )
-			continue;
-		if( world.depths[r->cmd].kind == DEPTH_PLANE )
-			R_PlaneDepth( world.depths[r->cmd].ziorigin, world.depths[r->cmd].zistepu, world.depths[r->cmd].zistepv, r, left - r->u, right - left );
-		else if( world.depths[r->cmd].kind == DEPTH_SKY )
-			R_SkyDepth( r, left - r->u, right - left );
-	}
-}
-
-static void R_WorldDepth( const spanqueue_t *q, int strip )
-{
-	int from = vid.width, to = 0;
-
-	for( int i = q->first[strip]; i < q->first[strip + 1]; i++ )
-	{
-		const spanitem_t *r = &q->sorted[i];
-
-		if( r->count >= 0 )
-		{
-			from = Q_min( from, r->u );
-			to = Q_max( to, r->u + r->count );
-			continue;
-		}
-
-		const tricmd_t *c = &q->tris[r->cmd];
-
-		if( c->style == TRI_GLOW )
-			continue;
-		from = Q_min( from, Q_min( c->u[0], Q_min( c->u[1], c->u[2] )));
-		to = Q_max( to, Q_max( c->u[0], Q_max( c->u[1], c->u[2] )));
-	}
-
-	// (whole cache lines. Up to seven pixels past the end of a line are read)
-	from = Q_max( from, 0 ) & ~31;
-	to = Q_min(( to + 8 + 31 ) & ~31, vid.width );
-	if( from >= to )
-		return;
-
-	// what there is already may have models in it
-	if( world.known[strip].from >= world.known[strip].to )
-	{
-		R_WorldDepthPart( strip, from, to );
-		world.known[strip].from = from;
-		world.known[strip].to = to;
-		return;
-	}
-	R_WorldDepthPart( strip, from, world.known[strip].from );
-	R_WorldDepthPart( strip, world.known[strip].to, to );
-	world.known[strip].from = Q_min( world.known[strip].from, from );
-	world.known[strip].to = Q_max( world.known[strip].to, to );
-}
-
-// no world this time: the depth is cleared, all of it (R_SetupFrameQ)
-void R_NoWorldDepth( void )
-{
-	world.numbands = 0;
-	world.lean = false;
-	for( int i = 0; i < MAX_STRIPS; i++ )
-	{
-		world.known[i].from = 0;
-		world.known[i].to = vid.width;
-	}
-}
-
 // the triangles from r on, up to something else: returns the last
 static const spanitem_t *R_DrawTriangles( const spanqueue_t *q, const spanitem_t *r, const spanitem_t *end, int strip )
 {
-	const int  first = strip << STRIP_SHIFT, last = first + ( 1 << STRIP_SHIFT );
-	const int  way = R_TryoutWay();
-	int        what = -1;
-	uint64_t   pixels = 0; // about
-	trystart_t start;
+	const int first = strip << STRIP_SHIFT, last = first + ( 1 << STRIP_SHIFT );
 
 	for( ; r < end && r->count < 0; r++ )
-	{
-		const tricmd_t *c = &q->tris[r->cmd];
-		const int lines = Q_min( last, c->v[2] ) - Q_max( first, c->v[0] );
-		const int width = Q_max( c->u[0], Q_max( c->u[1], c->u[2] )) - Q_min( c->u[0], Q_min( c->u[1], c->u[2] ));
-		const int kind = c->style == TRI_ADDITIVE && lines * width > 1000 ? TRY_BEAMS : TRY_TRIANGLES;
-
-		if( kind != what )
-		{
-			if( what >= 0 )
-				R_EndTryout( what, way, &start, pixels );
-			start = R_StartTryout();
-			what = kind;
-			pixels = 0;
-		}
-		pixels += lines * width / 2;
-		R_DrawTriangleLines( c, first, last, way );
-	}
-	R_EndTryout( what, way, &start, pixels );
+		R_DrawTriangleLines( &q->tris[r->cmd], first, last );
 	return r - 1;
-}
-
-// the world's part of a strip
-static void R_DrawWorldStrip( const spanqueue_t *q, const scanspans_t *w, int strip )
-{
-	const spanitem_t *r = &w->items[w->strips[strip]], *end = &w->items[w->strips[strip + 1]];
-	const trystart_t start = R_StartTryout();
-	uint64_t pixels = 0;
-
-	while( r < end )
-	{
-		const spanitem_t *next;
-		qboolean all = true;
-		int      count = 0;
-
-		for( next = r; next < end && next->v == r->v; next++ )
-		{
-			all &= q->worldcmds[next->cmd] >= 0;
-			count += next->count;
-		}
-		if( world.lean && all && count == vid.width )
-			R_ClaimLine( d_viewbuffer + r_screenwidth * r->v, vid.width );
-		pixels += count;
-
-		for( ; r < next; r++ )
-		{
-			const int cmd = q->worldcmds[r->cmd];
-
-			if( cmd < 0 )
-				continue;
-			if( q->cmds[cmd].style == SPAN_SKY )
-			{
-				if( !world.lean )
-					R_SkyDepth( r, 0, r->count );
-				R_DrawSkySpan( q, r );
-			}
-			else R_DrawSurfaceSpan( &q->cmds[cmd], r, !world.lean );
-		}
-	}
-	R_EndTryout( TRY_WALLS, world.lean, &start, pixels );
 }
 
 static void R_DrawStrips( void *arg )
@@ -1529,27 +1246,30 @@ static void R_DrawStrips( void *arg )
 		const int n = q->numworld ? ( strip - ( q->world[0]->first >> STRIP_SHIFT )) / q->worldstrips : 0;
 
 		if( n >= 0 && n < q->numworld )
-			R_DrawWorldStrip( q, q->world[n], strip );
-
-		end = &q->sorted[q->first[strip + 1]];
-		if( world.lean && q->first[strip] < q->first[strip + 1] )
 		{
-			const trystart_t start = R_StartTryout();
+			const scanspans_t *w = q->world[n];
 
-			R_WorldDepth( q, strip );
-			R_EndTryout( TRY_WALLS, 1, &start, 0 ); // (it was saved there)
+			end = &w->items[w->strips[strip + 1]];
+			for( const spanitem_t *r = &w->items[w->strips[strip]]; r < end; r++ )
+			{
+				const int cmd = q->worldcmds[r->cmd];
+
+				if( cmd < 0 )
+					continue;
+				if( q->cmds[cmd].style == SPAN_SKY )
+					R_DrawSkySpan( q, r );
+				else R_DrawSurfaceSpan( &q->cmds[cmd], r );
+			}
 		}
 
+		end = &q->sorted[q->first[strip + 1]];
 		for( const spanitem_t *r = &q->sorted[q->first[strip]]; r < end; r++ )
 		{
 			if( r->count < 0 )
 				r = R_DrawTriangles( q, r, end, strip );
 			else if( q->cmds[r->cmd].style == SPAN_SKY )
-			{
-				R_SkyDepth( r, 0, r->count );
 				R_DrawSkySpan( q, r );
-			}
-			else R_DrawSurfaceSpan( &q->cmds[r->cmd], r, true );
+			else R_DrawSurfaceSpan( &q->cmds[r->cmd], r );
 		}
 	}
 }
@@ -1885,27 +1605,12 @@ void R_StartWorld( scanspans_t *const *out, int numbands, int stripseach, int nu
 	for( int i = 0; i < world.numbands; i++ )
 		world.bands[i] = out[i];
 	world.open = true;
-
-	world.lean = R_TryoutWay();
-	while( world.maxdepths < numsurfs )
-		world.depths = R_Grow( world.depths, &world.maxdepths, 2048, sizeof( *world.depths ));
-	memset( world.depths, 0, numsurfs * sizeof( *world.depths ));
-	memset( world.known, 0, sizeof( world.known ));
 	R_AttachWorld( sq );
 }
 
 void R_SetWorldSurface( int num, int cmd )
 {
 	sq->worldcmds[num] = cmd;
-	if( cmd < 0 )
-		return;
-
-	const spancmd_t *c = &sq->cmds[cmd];
-
-	world.depths[num].kind = c->style == SPAN_SKY ? DEPTH_SKY : DEPTH_PLANE;
-	world.depths[num].ziorigin = c->ziorigin;
-	world.depths[num].zistepu = c->zistepu;
-	world.depths[num].zistepv = c->zistepv;
 }
 
 void R_EndWorld( void )
@@ -1988,7 +1693,7 @@ void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalver
 
 	if( vid.is2d )
 	{
-		R_DrawTriangleLines( t, 0, vid.height, true );
+		R_DrawTriangleLines( t, 0, vid.height );
 		return;
 	}
 
