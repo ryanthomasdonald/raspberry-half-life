@@ -433,7 +433,6 @@ typedef struct {
     const uint8_t *src8;
     const uint32_t *pal;
     const uint32_t *src32;
-    const uint16_t *src16;      /* its colours are in pal (65536 of them) */
     const uint64_t *lin;        /* filtered, 8-bit: the palette in linear light */
 } blit_args;
 
@@ -620,12 +619,6 @@ static void expand_src_row(const rs_scaler *s, int b, int r, uint32_t *out, cons
             tmp[x] = a->pal[row[x]];
             lin[x] = a->lin[row[x]];
         }
-    } else if (a->src16) {
-        const uint16_t *row = a->src16 + (size_t)r * s->src_w;
-        for (int x = 0; x < s->src_w; x++) {
-            tmp[x] = a->pal[row[x]];
-            lin[x] = lin_of(tmp[x]);
-        }
     } else {
         const uint32_t *row = a->src32 + (size_t)r * s->src_w;
         for (int x = 0; x < s->src_w; x++) {
@@ -666,13 +659,6 @@ static const uint32_t *image_row(const rs_scaler *s, int b, int y, uint32_t *cac
                 tmp[x] = mix(c0, a->lin[p0[x]], a->lin[p1[x]], w);
                 lin[x] = lin_of(tmp[x]);
             }
-        }
-    } else if (a->src16) {
-        const uint16_t *p0 = a->src16 + (size_t)r * s->src_w, *p1 = p0 + s->src_w;
-        for (int x = 0; x < s->src_w; x++) {
-            uint32_t c0 = a->pal[p0[x]], c1 = a->pal[p1[x]];
-            tmp[x] = c0 == c1 ? c0 : mix(c0, lin_of(c0), lin_of(c1), w);
-            lin[x] = lin_of(tmp[x]);
         }
     } else {
         const uint32_t *p0 = a->src32 + (size_t)r * s->src_w, *p1 = p0 + s->src_w;
@@ -774,10 +760,6 @@ static void int_band(const rs_scaler *s, int b, int nb, const blit_args *a)
                 const uint8_t *base = a->src8 + ro;
                 for (int px = x0; px < x1; px++)
                     line[px] = a->pal[base[s->col_off[px]]];
-            } else if (a->src16) {
-                const uint16_t *base = a->src16 + ro;
-                for (int px = x0; px < x1; px++)
-                    line[px] = a->pal[base[s->col_off[px]]];
             } else {
                 const uint32_t *base = a->src32 + ro;
                 for (int px = x0; px < x1; px++)
@@ -826,11 +808,28 @@ void rs_blit32(const rs_scaler *s, uint32_t *dst, size_t pitch, const uint32_t *
     blit(s, &a);
 }
 
-void rs_blit16(const rs_scaler *s, uint32_t *dst, size_t pitch, const uint16_t *src,
-               const uint32_t *lut)
+/* (the picture's size in place of the scaler's) */
+typedef struct {
+    blit_args a;
+    int w, h;
+} copy_args;
+
+static void copy_band(const rs_scaler *s, int b, int nb, const blit_args *a)
 {
-    blit_args a = { .dst = dst, .pitch = pitch, .src16 = src, .pal = lut };
-    blit(s, &a);
+    const copy_args *c = (const copy_args *)a;
+    int y0, y1;
+    (void)s;
+    band(c->h, b, nb, &y0, &y1);
+    for (int y = y0; y < y1; y++)
+        memcpy((uint8_t *)a->dst + (size_t)y * a->pitch, a->src32 + (size_t)y * c->w,
+               sizeof(uint32_t) * (size_t)c->w);
+}
+
+void rs_copy32(const rs_scaler *s, uint32_t *dst, size_t pitch, const uint32_t *src,
+               int w, int h)
+{
+    copy_args c = { .a = { .dst = dst, .pitch = pitch, .src32 = src }, .w = w, .h = h };
+    run_bands(s, copy_band, &c.a);
 }
 
 void rs_blit(const rs_scaler *s, uint32_t *dst, size_t pitch,

@@ -1513,7 +1513,7 @@ static edict_t *GAME_EXPORT SV_FindEntityByString( edict_t *pStartEdict, const c
 			t = SV_GetString( *(string_t *)&((byte *)&ed->v)[desc->fieldOffset] );
 			if( t != NULL && t != svgame.globals->pStringBase )
 			{
-				if( !Q_strcmp( t, pszValue ))
+				if( t[0] == pszValue[0] && !Q_strcmp( t, pszValue ))
 					return ed;
 			}
 			break;
@@ -1736,6 +1736,9 @@ static edict_t *pfnEntitiesInPVS( edict_t *pview )
 	VectorAdd( pview->v.origin, pview->v.view_ofs, viewpoint );
 	pchain = SV_EdictNum( 0 );
 
+	// (once for all of them: every save asks this for each way out of the map)
+	const byte *visible = Mod_GetPVSForPoint( viewpoint );
+
 	for( int i = 1; i < svgame.numEntities; i++ )
 	{
 		edict_t *pent = SV_EdictNum( i );
@@ -1748,7 +1751,7 @@ static edict_t *pfnEntitiesInPVS( edict_t *pview )
 			ptest = pent->v.aiment;
 		else ptest = pent;
 
-		if( SV_BoxInPVS( viewpoint, ptest->v.absmin, ptest->v.absmax ))
+		if( Mod_BoxVisible( ptest->v.absmin, ptest->v.absmax, visible ))
 		{
 			pent->v.chain = pchain;
 			pchain = pent;

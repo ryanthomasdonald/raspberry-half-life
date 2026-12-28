@@ -14,6 +14,10 @@
  * vertical blank, like a real panel with vsync, and RHL_FAKE_STATS=1
  * prints frames per second and how many presented frames were exact
  * repeats of the previous one.
+ *
+ * rv_frame hands out three buffers in turn, as the Pi's display does.
+ * RHL_FAKE_POISON=1 fills each with magenta before it is drawn in, so that
+ * nobody gets away with counting on what was there.
  */
 #include "video.h"
 
@@ -37,9 +41,11 @@ static struct {
     long long stat_start_ns;
     int buffered;               /* frames go through present_queue */
     rs_fit fit;
-    const uint32_t *lut16;
+    int true_colour;
     const uint32_t *ov;
     int ow, oh;
+    uint32_t *direct[3];
+    int back, poison;
 } P;
 
 static void show_frame(const uint8_t *src, const uint32_t pal[256],
@@ -73,8 +79,8 @@ int rv_init(const rv_config *cfg)
     P.every = (e = getenv("RHL_FAKE_EVERY")) ? atoi(e) : 0;
     P.vsync_hz = (e = getenv("RHL_FAKE_VSYNC_HZ")) ? atoi(e) : 0;
     P.stats = (e = getenv("RHL_FAKE_STATS")) ? atoi(e) : 0;
-    P.lut16 = cfg->lut16;
-    P.prev = calloc((size_t)cfg->src_w * cfg->src_h, P.lut16 ? 2 : 1);
+    P.true_colour = cfg->true_colour;
+    P.prev = calloc((size_t)cfg->src_w * cfg->src_h, P.true_colour ? 4 : 1);
     P.remaining = (e = getenv("RHL_FAKE_COUNT")) ? atoi(e) : 1;
     if (P.remaining < 1)
         P.remaining = 1;
@@ -90,7 +96,7 @@ int rv_init(const rv_config *cfg)
     if (cfg->buffered) {
         int n = rs_bands_from_env();
         rs_set_bands(&P.sc, n > 1 ? n - 1 : 1);
-        P.buffered = pq_start(show_frame, cfg->src_w, cfg->src_h, P.lut16 ? 2 : 1) == 0;
+        P.buffered = pq_start(show_frame, cfg->src_w, cfg->src_h, P.true_colour ? 4 : 1) == 0;
     } else
         rs_set_bands(&P.sc, rs_bands_from_env());
     if (P.buffered)
@@ -143,6 +149,36 @@ static void wait_vblank(void)
     P.next_vblank_ns += period;
 }
 
+uint32_t *rv_frame(void)
+{
+    const char *e = getenv("RHL_NO_COPY");
+
+    if (!P.true_colour || P.buffered || (e && *e && atoi(e) == 0))
+        return NULL;
+    for (int i = 0; i < 3; i++)
+        if (!P.direct[i] && !(P.direct[i] = calloc((size_t)P.sc.src_w * P.sc.src_h, 4)))
+            return NULL;
+    P.poison = (e = getenv("RHL_FAKE_POISON")) && atoi(e);
+    return P.direct[P.back];
+}
+
+static void free_direct(void)
+{
+    for (int i = 0; i < 3; i++) {
+        free(P.direct[i]);
+        P.direct[i] = NULL;
+    }
+    P.back = 0;
+}
+
+static void next_direct(void)
+{
+    P.back = (P.back + 1) % 3;
+    if (P.poison)
+        for (int i = 0; i < P.sc.src_w * P.sc.src_h; i++)
+            P.direct[P.back][i] = 0xffff00ffu;
+}
+
 void rv_wait_ready(void)
 {
     if (P.buffered)
@@ -157,15 +193,15 @@ static void output_frame(void);
 
 static void blit(const uint8_t *src, const uint32_t pal[256])
 {
-    if (P.lut16)
-        rs_blit16(&P.sc, P.fb, (size_t)P.sc.phys_w * 4, (const uint16_t *)(const void *)src, P.lut16);
+    if (P.true_colour)
+        rs_blit32(&P.sc, P.fb, (size_t)P.sc.phys_w * 4, (const uint32_t *)(const void *)src);
     else
         rs_blit(&P.sc, P.fb, (size_t)P.sc.phys_w * 4, src, pal);
 }
 
-void rv_present(const uint8_t *src)
+void rv_present(const void *src)
 {
-    size_t n = (size_t)P.sc.src_w * P.sc.src_h * (P.lut16 ? 2 : 1);
+    size_t n = (size_t)P.sc.src_w * P.sc.src_h * (P.true_colour ? 4 : 1);
 
     if (P.stats && P.prev) {
         long long t = now_ns();
@@ -192,6 +228,8 @@ void rv_present(const uint8_t *src)
     P.waited = 0;
     blit(src, P.pal);
     output_frame();
+    if (src && src == P.direct[P.back])
+        next_direct();
 }
 
 /* Buffered: one frame, on the presenter thread. */
@@ -202,12 +240,6 @@ static void show_frame(const uint8_t *src, const uint32_t pal[256],
     rs_set_overlay(&P.sc, ov, ow, oh);
     blit(src, pal);
     output_frame();
-}
-
-void rv_present16(const uint16_t *src)
-{
-    if (P.lut16)
-        rv_present((const uint8_t *)src);
 }
 
 void rv_present32(const uint32_t *src)
@@ -247,6 +279,7 @@ void rv_shutdown(void)
 {
     pq_stop();
     P.buffered = 0;
+    free_direct();
     rs_free(&P.sc);
     free(P.fb);
     free(P.prev);
@@ -255,6 +288,10 @@ void rv_shutdown(void)
 }
 
 static rv_timing PT;
+
+void rv_overlay_changed(void)
+{
+}
 
 void rv_set_overlay(const uint32_t *ov, int w, int h)
 {
@@ -289,16 +326,17 @@ int rv_resize(int src_w, int src_h, int fit)
     int buffered = P.buffered, bands = P.sc.bands;
     pq_stop();
     P.buffered = 0;
+    free_direct();
     rs_free(&P.sc);
     P.sc = n;
     P.fit = f;
     P.ov = NULL;
     rs_set_bands(&P.sc, bands);
     free(P.prev);
-    P.prev = calloc((size_t)src_w * src_h, P.lut16 ? 2 : 1);
+    P.prev = calloc((size_t)src_w * src_h, P.true_colour ? 4 : 1);
     rs_clear(&P.sc, P.fb, (size_t)P.sc.phys_w * 4, 0xff000000u);
     if (buffered)
-        P.buffered = pq_start(show_frame, src_w, src_h, P.lut16 ? 2 : 1) == 0;
+        P.buffered = pq_start(show_frame, src_w, src_h, P.true_colour ? 4 : 1) == 0;
     return 0;
 }
 

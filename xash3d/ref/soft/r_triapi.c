@@ -27,7 +27,8 @@ static finalvert_t triv[3];
 static int         vertcount, n;
 static int         mode;
 static short       s, t;
-static uint        light;
+qboolean tri_color_valid; // the colour is the last one asked for (R_Set2DMode changes it)
+static int         light;            // the colour's brightness, 0..LIGHT_FULL: each vertex has its own
 
 /*
 ===============================================================
@@ -85,35 +86,46 @@ _TriColor4f
 */
 void GAME_EXPORT _TriColor4f( float rr, float gg, float bb, float aa )
 {
+	// most of a beam or a sprite is one colour
+	static float last[4];
+	static int   lastmode = -1;
+
+	if( rr == last[0] && gg == last[1] && bb == last[2] && aa == last[3] && ( vid.rendermode | vid.is2d << 8 ) == lastmode && tri_color_valid )
+		return;
+	last[0] = rr;
+	last[1] = gg;
+	last[2] = bb;
+	last[3] = aa;
+	lastmode = vid.rendermode | vid.is2d << 8;
+	tri_color_valid = true;
+
+	vid.given[0] = rr;
+	vid.given[1] = gg;
+	vid.given[2] = bb;
+	vid.given[3] = aa;
+
 	// pglColor4f( r, g, b, a );
 	if( vid.rendermode == kRenderTransAdd || vid.rendermode == kRenderGlow )
 		rr *= aa, gg *= aa, bb *= aa;
 
-	// gEngfuncs.Con_Printf("%d\n", vid.alpha);
+	const float rgba[4] = { bound( 0.0f, rr, 1.0f ), bound( 0.0f, gg, 1.0f ), bound( 0.0f, bb, 1.0f ), bound( 0.0f, aa, 1.0f ) };
+	const float brightest = Q_max( rgba[0], Q_max( rgba[1], rgba[2] ));
 
-	light = ( rr + gg + bb ) * 31 / 3;
-	if( light > 31 )
-		light = 31;
+	// a triangle has one tint, and a brightness at each corner
+	light = brightest * LIGHT_FULL;
+	if( brightest > 0.0f ) // (black has no tint: a beam that fades out keeps that of its other end)
+	{
+		const float scale = 256.0f / brightest;
+
+		for( int i = 0; i < 3; i++ )
+			vid.tint[i] = rgba[i] * scale + 0.5f;
+	}
 
 	if( !vid.is2d && vid.rendermode == kRenderNormal )
 		return;
 
-	const float rgba[4] = { rr, gg, bb, aa };
-
-	for( int i = 0; i < 4; i++ )
-		vid.rgba[i] = bound( 0.0f, rgba[i], 1.0f ) * 255.0f + 0.5f;
-
-	vid.alpha = aa * 7;
-	if( vid.alpha > 7 )
-		vid.alpha = 7;
-
-	if( rr == 1 && gg == 1 && bb == 1 )
-	{
-		vid.color = COLOR_WHITE;
-		return;
-	}
-	R_InitColors();
-	vid.color = PIXEL_RGB( vid.rgba[0], vid.rgba[1], vid.rgba[2] );
+	vid.alpha = rgba[3] * 255.0f + 0.5f;
+	vid.color = PIXEL_RGB((uint)( rgba[0] * 255.0f + 0.5f ), (uint)( rgba[1] * 255.0f + 0.5f ), (uint)( rgba[2] * 255.0f + 0.5f ));
 }
 
 /*
@@ -172,28 +184,19 @@ TriTexCoord2f
 
 =============
 */
+static inline float TriWrap( float u )
+{
+	if( u >= 0.0f && u <= 1.0f )
+		return u;
+	if( !( fabsf( u ) < 1000000.0f )) // (nor a number that isn't one)
+		return 0.0f;
+	return u > 0.0f ? u - ceilf( u ) + 1.0f : u - floorf( u );
+}
+
 void GAME_EXPORT TriTexCoord2f( float u, float v )
 {
-	double u1 = 0, v1 = 0;
-	u = fmodf( u, 10 );
-	v = fmodf( v, 10 );
-	if( u < 1000 && u > -1000 )
-		u1 = u;
-	if( v < 1000 && v > -1000 )
-		v1 = v;
-	while( u1 < 0 )
-		u1 = u1 + 1;
-	while( v1 < 0 )
-		v1 = v1 + 1;
-
-	while( u1 > 1 )
-		u1 = u1 - 1;
-	while( v1 > 1 )
-		v1 = v1 - 1;
-
-
-	s = r_affinetridesc.skinwidth * bound( 0.01, u1, 0.99 );
-	t = r_affinetridesc.skinheight * bound( 0.01, v1, 0.99 );
+	s = r_affinetridesc.skinwidth * bound( 0.01f, TriWrap( u ), 0.99f );
+	t = r_affinetridesc.skinheight * bound( 0.01f, TriWrap( v ), 0.99f );
 }
 
 /*
@@ -260,6 +263,7 @@ static void R_RenderTriangle2D( finalvert_t *fv1, finalvert_t *fv2, finalvert_t 
 	RI.aliasvrect.height = RI.aliasvrectbottom = vid.height;
 
 	// set by the 3D view, which may not have been drawn yet
+	R_KeepPicture();
 	d_viewbuffer = (void *)vid.buffer;
 	r_screenwidth = vid.rowbytes;
 
@@ -294,7 +298,7 @@ void GAME_EXPORT TriVertex3f( float x, float y, float z )
 
 	if( mode == TRI_TRIANGLES )
 	{
-		setup( &triv[vertcount], x, y, z, light << 8, s, t );
+		setup( &triv[vertcount], x, y, z, light, s, t );
 		vertcount++;
 		if( vertcount == 3 )
 		{
@@ -305,7 +309,7 @@ void GAME_EXPORT TriVertex3f( float x, float y, float z )
 	}
 	if( mode == TRI_TRIANGLE_FAN )
 	{
-		setup( &triv[vertcount], x, y, z, light << 8, s, t );
+		setup( &triv[vertcount], x, y, z, light, s, t );
 		vertcount++;
 		if( vertcount >= 3 )
 		{
@@ -317,7 +321,7 @@ void GAME_EXPORT TriVertex3f( float x, float y, float z )
 	}
 	if( mode == TRI_TRIANGLE_STRIP )
 	{
-		setup( &triv[n], x, y, z, light << 8, s, t );
+		setup( &triv[n], x, y, z, light, s, t );
 		n++;
 		vertcount++;
 		if( n == 3 )

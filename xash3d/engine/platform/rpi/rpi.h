@@ -18,4 +18,35 @@ void RPi_BeginFrame( void );
 void RPi_DrawStats( void );
 void RPi_ForgetCursor( void );
 
+// slow_rpi.c: what a frame's time goes to. Phases nest: each is charged with its
+// own time, without that of those inside it
+typedef enum
+{
+	RP_OTHER,
+	RP_INPUT,
+	RP_COMMANDS,
+	RP_GAME,     // the server: monsters, physics
+	RP_CLIENT,
+	RP_VIEW,     // the 3D view, up to
+	RP_DRAWING,  // filling its pixels, on all cores
+	RP_HUD,
+	RP_SCALING,
+	RP_WAIT,     // for the screen
+	RP_SOUND,
+	RP_SAVING,
+	RP_FILES,
+	RP_MODELS,
+	RP_COUNT
+} rpi_phase_t;
+
+void RPi_Enter( rpi_phase_t phase );
+void RPi_Leave( void );
+void RPi_LoadedFile( const char *name, double seconds );
+void RPi_SlowFrameEnd( void );
+void RPi_SlowFrameStart( void );
+void RPi_SlowShutdown( void );
+int FS_FailedWrites( void ); // (filesystem_engine.c)
+struct fs_api_t;
+void RPi_TimeFiles( struct fs_api_t *api );
+
 #endif // PLATFORM_RPI_H

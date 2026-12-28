@@ -28,7 +28,7 @@ source_checked /boot/rhl.env
 
 # Exported so the engine (src/platform) sees them.
 export RHL_ROTATE RHL_FIT RHL_MODE RHL_VSYNC RHL_DRM_DEVICE RHL_BUFFERED \
-	RHL_DISPLAY_WAIT RHL_STATS RHL_SCALE_BANDS \
+	RHL_MOUSE_SMOOTH RHL_DISPLAY_WAIT RHL_STATS RHL_SCALE_BANDS RHL_HW_SCALE RHL_NO_COPY RHL_SLOW_LOG RHL_PROFILE \
 	RHL_AUDIO RHL_AUDIO_CARD RHL_AUDIO_HW_DB RHL_AUDIO_LATENCY_MS \
 	RHL_AUDIO_DEVICE
 
@@ -65,11 +65,36 @@ fi
 # loaded asynchronously by mdev at boot).
 i=0
 while ! ls /dev/dri/card* >/dev/null 2>&1 && [ $i -lt 100 ]; do
+	# still nothing after 3 s: go over the devices once more
+	if [ $i -eq 30 ]; then
+		echo "rhl-launch: no display yet, loading drivers again" >> /tmp/rhl-boot.log
+		/usr/bin/rhl-coldplug
+	fi
 	sleep 0.1
 	i=$((i + 1))
 done
 
 echo "rhl-launch: started at $(cut -d' ' -f1 /proc/uptime) s" >> /tmp/rhl-boot.log
+
+# The Raspberry Pi's kernel asks a mouse for news every 16 ms only (others: as often as
+# the mouse says, 8 ms or less). The screen has a new frame every 16.7: now and then one
+# got two of the mouse's steps, and the view jumped, every 0.4 s. The kernel command line
+# asks for 1 ms (usbhid.mousepoll, and kbpoll: a key gets here sooner); this is for other
+# rates. What is plugged in already has to be let go and taken again for it.
+usb_rate() {	# usb_rate PARAMETER MS CAPABILITY VALUE: "rel" or "key", what it must match
+	set_to=/sys/module/usbhid/parameters/$1
+	[ -w $set_to ] && [ "$(cat $set_to)" != "$2" ] || return 0
+	echo "$2" > $set_to || return 0
+	for i in /sys/bus/usb/drivers/usbhid/*:*; do
+		cat "$i"/*/input/input*/capabilities/$3 2>/dev/null | grep -q "$4" || continue
+		echo "${i##*/}" > /sys/bus/usb/drivers/usbhid/unbind
+		echo "${i##*/}" > /sys/bus/usb/drivers/usbhid/bind
+		echo "rhl-launch: $1 ${i##*/}: every $2 ms" >> /tmp/rhl-boot.log
+	done
+}
+usb_rate mousepoll "${RHL_MOUSE_POLL_MS:-1}" rel '[^0]'
+# (a keyboard has the keys Q to P: the last word ends in ffff...)
+usb_rate kbpoll "${RHL_KEYBOARD_POLL_MS:-1}" key 'fffffffffffffffe$'
 
 # A black, cursor-less console between programs.
 blank() { printf '\033[2J\033[H\033[?25l' > /dev/tty1 2>/dev/null; }
@@ -86,6 +111,24 @@ cpu_governor() {
 	for g in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor; do
 		[ -w "$g" ] && echo "$1" > "$g" 2>/dev/null
 	done
+}
+
+# What went wrong, for reading on a PC: rhl-log.txt on the HALFLIFE drive.
+save_log() {
+	boot_rw rw
+	{
+		echo "=== $(cat /etc/rhl-version 2>/dev/null): status $1, $(cut -d' ' -f1 /proc/uptime) s after power-on"
+		tr -d '\0' < /proc/device-tree/model 2>/dev/null; echo
+		echo "=== display"
+		echo "gpu: $(tr -d '\0' < /proc/device-tree/gpu/status 2>/dev/null)"
+		ls -l /dev/dri 2>&1
+		for c in /sys/class/drm/card*-*/status; do [ -e "$c" ] && echo "$c: $(cat "$c")"; done
+		echo "=== boot"; cat /tmp/rhl-boot.log
+		echo "=== modules"; lsmod
+		echo "=== game"; cat /tmp/rhl.log
+		echo "=== kernel"; dmesg
+	} > /boot/rhl-log.txt.tmp 2>&1 && sync && mv -f /boot/rhl-log.txt.tmp /boot/rhl-log.txt
+	boot_rw ro
 }
 
 no_game() {
@@ -116,18 +159,91 @@ for f in halflife.wad gfx.wad liblist.gam maps/c0a0.bsp; do
 done
 
 # Left by a power cut in the middle of a save: the old save is still whole.
-if ls "$GAME_DIR"/valve/*.rhltmp "$GAME_DIR"/valve/save/*.rhltmp >/dev/null 2>&1; then
+for f in "$GAME_DIR"/valve/*.rhltmp "$GAME_DIR"/valve/save/*.rhltmp; do
+	[ -e "$f" ] || continue		# (a pattern that matched nothing)
 	boot_rw rw
-	rm -f "$GAME_DIR"/valve/*.rhltmp "$GAME_DIR"/valve/save/*.rhltmp
+	rm -f "$f"
 	boot_rw ro
-fi
+done
+
+# The Pi has no clock of its own: every power-on starts in 1970, and a game saved
+# then is at the very end of the Load Game list, which puts the newest first. So
+# start from the newest of the saves (and of our own files), and a minute more.
+set_clock() {
+	newest=$(ls -t "$GAME_DIR"/valve/save/*.sav "$GAME_DIR"/valve/*.cfg \
+		/boot/engine/version.txt /etc/rhl-version 2>/dev/null | head -n 1)
+	[ -n "$newest" ] || return 0
+	then=$(date -r "$newest" +%s 2>/dev/null) || return 0
+	# (nothing beyond 2100: some file with a nonsense date)
+	if [ "$then" -gt "$(date +%s)" ] && [ "$then" -lt 4102444800 ]; then
+		date -s "@$((then + 60))" > /dev/null 2>&1
+		echo "rhl-launch: clock set after $newest: $(date)" >> /tmp/rhl-boot.log
+	fi
+}
+[ -n "${RHL_BOOT_MOUNT:-}" ] && set_clock	# (never a PC's)
+
+rm -rf /tmp/rhl-save-*	# the running game's own files, if it crashed
 
 cpu_governor "${RHL_CPU_GOVERNOR:-performance}"
 blank
-cd /usr/lib/rhl || exit 1
+# A test image takes a newer engine from the card, if there is one: the files of
+# a build in the "engine" folder of the HALFLIFE drive, instead of a new image.
+# (Copied to RAM: the card's drive can then be made writable for saves. Not in a
+# release image.)
+ENGINE=/usr/lib/rhl
+version=$(cut -d' ' -f1 /etc/rhl-version 2>/dev/null)
+# (one built for the Pi 5's processor doesn't run on a Pi 4)
+board=pi4
+grep -q bcm2712 /proc/device-tree/compatible 2>/dev/null && board=pi5
+if [ -r /boot/engine/board.txt ] && [ "$(cat /boot/engine/board.txt)" != $board ]; then
+	echo "rhl-launch: the engine on the card isn't for a $board: ignored" >> /tmp/rhl-boot.log
+elif [ ! -e /etc/rhl-release ] && [ -r /boot/engine/libxash.so ]; then
+	rm -rf /tmp/engine
+	mkdir -p /tmp/engine
+	if cp $ENGINE/* /tmp/engine/ && cp /boot/engine/*.so /tmp/engine/; then
+		ENGINE=/tmp/engine
+		[ -r /boot/engine/xash3d ] && cp /boot/engine/xash3d /tmp/engine/
+		chmod 755 /tmp/engine/*
+		version=$(cat /boot/engine/version.txt 2>/dev/null)
+		echo "rhl-launch: engine from the card: $version" >> /tmp/rhl-boot.log
+	fi
+fi
+export RHL_ENGINE="$version ($board)" # for slow-frames.txt
+# The game loads most sounds the first time they are heard, and some pictures the
+# first time they are seen. Off the card that takes a frame or two: after each save
+# Linux has forgotten where the card's files are (cardguard.c changes how it is
+# mounted), and finds one by reading its whole folder again. So copy those folders to
+# memory, in the background, and when a copy is complete put it in the folder's place
+# (the card itself stays as it is). Then read the maps ahead: level changes are quicker.
+in_memory() {
+	for d in sound sprites models media; do
+		from="$GAME_DIR/valve/$d"
+		[ -d "$from" ] || continue
+		# room for twice as much as it takes, or not at all
+		need=$(du -sk "$from" | cut -f1)
+		free=$(sed -n 's/^MemAvailable: *\([0-9]*\) kB/\1/p' /proc/meminfo)
+		[ $((need * 2 + 200000)) -lt "${free:-0}" ] || continue
+		rm -rf "/tmp/mem/$d"
+		mkdir -p "/tmp/mem/$d"
+		if cp -r "$from/." "/tmp/mem/$d/" && mount --bind "/tmp/mem/$d" "$from"; then
+			echo "rhl-launch: $d is in memory ($need kB) at $(cut -d' ' -f1 /proc/uptime) s" >> /tmp/rhl-boot.log
+		else
+			rm -rf "/tmp/mem/$d"
+		fi
+	done
+	cat "$GAME_DIR"/valve/*.wad
+	free=$(sed -n 's/^MemAvailable: *\([0-9]*\) kB/\1/p' /proc/meminfo)
+	[ "${free:-0}" -gt 1000000 ] && find "$GAME_DIR/valve/maps" -name '*.bsp' ! -name '._*' -exec cat {} +
+}
+if [ ! -e /tmp/mem ]; then
+	mkdir /tmp/mem
+	( in_memory > /dev/null 2>> /tmp/rhl-boot.log ) &
+fi
+
+cd $ENGINE || exit 1
 # shellcheck disable=SC2086 # RHL_ARGS is deliberately word-split
 XASH3D_BASEDIR="$GAME_DIR" XASH3D_RODIR=/usr/share/rhl \
-	LD_LIBRARY_PATH=/usr/lib/rhl ./xash3d -ref soft $RHL_ARGS \
+	LD_LIBRARY_PATH=$ENGINE ./xash3d -ref soft $RHL_ARGS \
 	> /tmp/rhl.log 2>&1
 status=$?
 boot_rw ro	# (in case the engine died mid-write)
@@ -136,6 +252,12 @@ printf '\033[?25h' > /dev/tty1 2>/dev/null
 if [ $status -ne 0 ]; then
 	echo "rhl-launch: the game exited with status $status:" >&2
 	tail -n 20 /tmp/rhl.log >&2
+	# (the first failure since power-on is the one worth keeping)
+	if [ ! -e /tmp/rhl-log-saved ]; then
+		touch /tmp/rhl-log-saved
+		save_log $status
+		echo "rhl-launch: the full log is in rhl-log.txt on the HALFLIFE drive" >&2
+	fi
 	sleep 10
 elif [ ! -e /etc/rhl-release ]; then
 	# (not on a release image: it has no login; init restarts the launcher)

@@ -370,7 +370,9 @@ qboolean Image_SaveBMP( const char *name, rgbdata_t *pix )
 	byte		*pb;
 	int		pixel_size;
 
-	if( FS_FileExists( name, false ) && !Image_CheckFlag( IL_ALLOW_OVERWRITE ) )
+	// (a savegame's picture always goes with the save. And asking whether there is one
+	// already would wait until the save itself has reached the card)
+	if( Q_strnicmp( name, "save/", 5 ) && !Image_CheckFlag( IL_ALLOW_OVERWRITE ) && FS_FileExists( name, false ))
 		return false; // already existed
 
 	// bogus parameter check

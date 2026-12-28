@@ -19,11 +19,18 @@ RHL_ENGINE_LICENSE = GPL-3.0+
 RHL_ENGINE_LICENSE_FILES = COPYING
 RHL_ENGINE_DEPENDENCIES = libdrm alsa-lib host-pkgconf host-python3
 
+# (the link, which would get in the way of the files copied over it)
+RHL_ENGINE_OVERRIDE_SRCDIR_RSYNC_EXCLUSIONS = \
+	--exclude=/engine/platform/rpi/hw --exclude=/build
+
 # The hardware layer is a link in the repository: bring in the real files.
-# (And build outputs of the source folder, if any, out of the way.)
 define RHL_ENGINE_COPY_PLATFORM
-	rm -rf $(@D)/engine/platform/rpi/hw $(@D)/build
-	rsync -a $(BR2_EXTERNAL_RASPBERRY_HALF_LIFE_PATH)/../src/platform/ \
+	# (Buildroot copies the sources but leaves deleted ones: this only deletes)
+	rsync -a --delete --existing --ignore-existing \
+		--exclude=/build --exclude=/inst --exclude='/.*' --exclude=/COPYING \
+		--exclude=/engine/platform/rpi/hw --exclude=__pycache__ \
+		$(RHL_ENGINE_SITE)/ $(@D)/
+	rsync -a --delete $(BR2_EXTERNAL_RASPBERRY_HALF_LIFE_PATH)/../src/platform/ \
 		$(@D)/engine/platform/rpi/hw/
 	cp $(BR2_EXTERNAL_RASPBERRY_HALF_LIFE_PATH)/../LICENSE $(@D)/COPYING
 endef

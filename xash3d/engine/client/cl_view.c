@@ -15,6 +15,12 @@ GNU General Public License for more details.
 
 #include "common.h"
 #include "client.h"
+#if XASH_RPI
+#include "platform/rpi/rpi.h"
+#else // !XASH_RPI
+#define RPi_Enter( x )
+#define RPi_Leave()
+#endif // !XASH_RPI
 #include "const.h"
 #include "entity_types.h"
 #include "vgui_draw.h"
@@ -580,7 +586,9 @@ void V_PostRender( void )
 		S_ExtraUpdate();
 	}
 
+	RPi_Enter( RP_SAVING );
 	SCR_MakeScreenShot();
+	RPi_Leave();
 	ref.dllFuncs.R_AllowFog( true );
 	Platform_SetTimer( 0.0f );
 	ref.dllFuncs.R_EndFrame();

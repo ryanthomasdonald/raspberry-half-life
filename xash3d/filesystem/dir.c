@@ -35,6 +35,7 @@ GNU General Public License for more details.
 
 #include "port.h"
 #include "filesystem_internal.h"
+#include "cardguard.h"
 #include "crtlib.h"
 #include "xash3d_mathlib.h"
 #include "common/com_strings.h"
@@ -51,6 +52,9 @@ typedef struct dir_s
 	string name;
 	int numentries;
 	struct dir_s *entries; // sorted
+#if XASH_RPI
+	uint changes; // CG_FolderChanges when it was listed
+#endif // XASH_RPI
 } dir_t;
 
 static qboolean Platform_GetDirectoryCaseSensitivity( const char *dir )
@@ -140,6 +144,9 @@ static void FS_PopulateDirEntries( dir_t *dir, const char *path )
 		return;
 	}
 
+#if XASH_RPI
+	dir->changes = CG_FolderChanges( path );
+#endif // XASH_RPI
 	stringlistinit( &list );
 	listdirectory( &list, path, false );
 	if( !list.numstrings )
@@ -230,6 +237,9 @@ static void FS_MergeDirEntries( dir_t *dir, const stringlist_t *list )
 
 		newentry->numentries = oldentry->numentries;
 		newentry->entries = oldentry->entries;
+#if XASH_RPI
+		newentry->changes = oldentry->changes;
+#endif // XASH_RPI
 	}
 
 	// now we can free old tree and replace it with temporary
@@ -243,6 +253,16 @@ static int FS_MaybeUpdateDirEntries( dir_t *dir, const char *path, const char *e
 {
 	stringlist_t list;
 	int ret;
+
+#if XASH_RPI
+	// still what it was: then it isn't there. (Listing one of the card's folders takes
+	// milliseconds, and most files are looked for in several places)
+	const uint changes = CG_FolderChanges( path );
+
+	if( dir->changes == changes )
+		return -1;
+	dir->changes = changes;
+#endif // XASH_RPI
 
 	stringlistinit( &list );
 	listdirectory( &list, path, false );

@@ -1,0 +1,35 @@
+Saving a game: half the time
+
+Every save writes out every field that isn't zero of every thing in the map. It
+looked for zeros a byte at a time, and compared the names of fields letter by
+letter even when it was the same name as before. The saved games are the same.
+
+diff --git a/dlls/util.cpp b/dlls/util.cpp
+index 27c7ffe..3e70bef 100644
+--- a/dlls/util.cpp
++++ b/dlls/util.cpp
+@@ -1764,7 +1764,7 @@ unsigned short CSaveRestoreBuffer::TokenHash( const char *pszToken )
+ 		if( index >= m_pdata->tokenCount )
+ 			index -= m_pdata->tokenCount;
+ 
+-		if( !m_pdata->pTokens[index] || strcmp( pszToken, m_pdata->pTokens[index] ) == 0 )
++		if( !m_pdata->pTokens[index] || pszToken == m_pdata->pTokens[index] || strcmp( pszToken, m_pdata->pTokens[index] ) == 0 )
+ 		{
+ 			m_pdata->pTokens[index] = (char *)pszToken;
+ 			return index;
+@@ -2068,6 +2068,15 @@ void CSave::BufferString( char *pdata, int len )
+ 
+ int CSave::DataEmpty( const char *pdata, int size )
+ {
++	// four at a time: nearly every field is one or more numbers
++	for( ; size >= 4; size -= 4, pdata += 4 )
++	{
++		int number;
++
++		memcpy( &number, pdata, sizeof( number ) );
++		if( number )
++			return 0;
++	}
+ 	for( int i = 0; i < size; i++ )
+ 	{
+ 		if( pdata[i] )

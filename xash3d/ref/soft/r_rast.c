@@ -167,6 +167,7 @@ static void R_EmitEdge( mvertex_t *pv0, mvertex_t *pv1 )
 	edge = edge_p++;
 
 	edge->owner = r_pedge;
+	edge->first = edge->last = -1;
 
 	edge->nearzi = lzi0;
 
@@ -248,8 +249,8 @@ static void R_EmitEdge( mvertex_t *pv0, mvertex_t *pv1 )
 		pcheck->next = edge;
 	}
 
-	edge->nextremove = removeedges[v2];
-	removeedges[v2] = edge;
+	edge->first = v;
+	edge->last = v2;
 }
 
 
@@ -564,10 +565,8 @@ void R_RenderFace( msurface_t *fa, int clipflags )
 	surface_p->nearzi = r_nearzi;
 	surface_p->flags = fa->flags;
 	surface_p->insubmodel = insubmodel;
-	surface_p->spanstate = 0;
 	surface_p->entity = RI.currententity;
 	surface_p->key = r_currentkey++;
-	surface_p->spans = NULL;
 
 	mplane_t *pplane = fa->plane;
 // FIXME: cache this?
@@ -680,10 +679,8 @@ void R_RenderBmodelFace( bedge_t *pedges, msurface_t *psurf )
 	surface_p->nearzi = r_nearzi;
 	surface_p->flags = psurf->flags;
 	surface_p->insubmodel = true;
-	surface_p->spanstate = 0;
 	surface_p->entity = RI.currententity;
 	surface_p->key = r_currentbkey;
-	surface_p->spans = NULL;
 
 	mplane_t *pplane = psurf->plane;
 // FIXME: cache this?

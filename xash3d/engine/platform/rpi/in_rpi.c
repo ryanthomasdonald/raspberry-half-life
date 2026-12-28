@@ -27,7 +27,6 @@ static struct
 {
 	qboolean up;
 	qboolean lshift, rshift, lctrl, rctrl, lalt, ralt, lwin, rwin, caps, numlock;
-	float    move_x, move_y;     // for the game, taken by Platform_MouseMove
 	int      cursor_x, cursor_y; // in the menus
 	qboolean cursor_placed;
 	qboolean grab;
@@ -267,12 +266,8 @@ void Platform_RunEvents( void )
 			}
 			break;
 		case RI_MOUSE_MOTION:
-			if( in.grab )
-			{
-				in.move_x += ev.dx;
-				in.move_y += ev.dy;
-			}
-			else RPi_PlaceCursor( in.cursor_x + ev.dx, in.cursor_y + ev.dy );
+			if( !in.grab ) // (the game takes it in Platform_MouseMove)
+				RPi_PlaceCursor( in.cursor_x + ev.dx, in.cursor_y + ev.dy );
 			break;
 		case RI_MOUSE_WHEEL:
 			IN_MWheelEvent( ev.value );
@@ -283,9 +278,7 @@ void Platform_RunEvents( void )
 
 void Platform_MouseMove( float *x, float *y )
 {
-	*x = in.move_x;
-	*y = in.move_y;
-	in.move_x = in.move_y = 0.0f;
+	ri_motion( x, y );
 }
 
 void GAME_EXPORT Platform_GetMousePos( int *x, int *y )
@@ -306,8 +299,10 @@ qboolean Platform_GetMouseGrab( void )
 
 void Platform_SetMouseGrab( qboolean enable )
 {
+	float x, y;
+
 	in.grab = enable;
-	in.move_x = in.move_y = 0.0f; // moved in the menu, not in the game
+	ri_motion( &x, &y ); // moved in the menu, not in the game
 }
 
 void Platform_SetCursorType( VGUI_DefaultCursor type )

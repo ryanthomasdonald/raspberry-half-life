@@ -81,9 +81,9 @@ public:
 			saveshot.ForceUnload();
 		else
 		{
-			char path[128];
+			saveshot.ForceUnload(); // (by its name: the old path)
+			saveshot.Reset();
 			snprintf( path, sizeof( path ), "save/%s.bmp", name );
-			saveshot.ForceUnload();
 			if( EngFuncs::FileExists( path, true ) )
 				saveshot.Load( path );
 
@@ -100,6 +100,7 @@ public:
 
 	CImage fallback;
 	CImage saveshot;
+	char   path[128]; // saveshot keeps only the address of it
 };
 
 class CMenuSavesListModel : public CMenuBaseModel, public CUtlVector<save_t>
