@@ -17,7 +17,6 @@ GNU General Public License for more details.
 #include "common.h"
 #include "client.h"
 #include "vid_common.h"
-#include "library.h"
 #include "rpi.h"
 #include "hw/video.h"
 #include "hw/input.h"
@@ -59,7 +58,7 @@ static struct
 	uint32_t *own;
 	int      vsync;
 	int      shown; // frames so far
-	int saved_w, saved_h; // the mode in video.cfg
+	int      saved_w, saved_h; // the mode in video.cfg
 	int      failed; // writes to the card, as the panel says
 	int      mouse_hz; // so too
 	vidmode_t *modes[ARRAYSIZE( vidmodes )]; // those that fit on this screen
@@ -322,69 +321,6 @@ void SW_UnlockBuffer( void )
 
 /*
 ==============
-RPi_MeasureScript
-
-An update may come with questions: engine/measure.txt on the card has commands for
-RPi_TestCommands, that load a map and let the renderer time itself (ref/soft/r_measure.h).
-The answers are kept in measured.txt and put in slow-frames.txt. Once for each engine
-==============
-*/
-#define MEASURED_FILE "measured.txt"
-
-qboolean rpi_measuring;
-
-static const char *RPi_MeasureScript( void )
-{
-	static char script[1024];
-	const char *path = getenv( "RHL_MEASURE" ), *engine = getenv( "RHL_ENGINE" );
-	FILE *f = fopen( COM_StringEmptyOrNULL( path ) ? "/boot/engine/measure.txt" : path, "r" );
-	char first[128];
-
-	if( !f )
-		return NULL;
-
-	const size_t len = fread( script, 1, sizeof( script ) - 1, f );
-
-	fclose( f );
-	script[len] = 0;
-	script[strcspn( script, "\r\n" )] = 0;
-	if( !script[0] )
-		return NULL;
-
-	// known already?
-	const int n = Q_snprintf( first, sizeof( first ), "%s\n", COM_StringEmptyOrNULL( engine ) ? "?" : engine );
-	char *known = (char *)FS_LoadFile( MEASURED_FILE, NULL, true );
-
-	if( known && !Q_strncmp( known, first, n ))
-	{
-		RPi_Measured( known + n );
-		script[0] = 0;
-	}
-	if( known )
-		Mem_Free( known );
-	rpi_measuring = script[0] != 0;
-	return script;
-}
-
-static void RPi_MeasureDone( void )
-{
-	const char *table = ref.hInstance ? COM_GetProcAddress( ref.hInstance, "r_measured" ) : NULL, *engine = getenv( "RHL_ENGINE" );
-	file_t *f;
-
-	rpi_measuring = false;
-	if( !table || !table[0] )
-		return;
-	RPi_Measured( table );
-	if(( f = FS_Open( MEASURED_FILE, "w", true )) != NULL )
-	{
-		FS_Printf( f, "%s\n", COM_StringEmptyOrNULL( engine ) ? "?" : engine );
-		FS_Write( f, table, Q_strlen( table ));
-		FS_Close( f );
-	}
-}
-
-/*
-==============
 RPi_TestCommands
 
 For tests: RHL_TEST_COMMANDS="300:save a;420:map c1a1" runs console commands at
@@ -398,14 +334,8 @@ static void RPi_TestCommands( void )
 	const int frame = vid_rpi.shown;
 
 	if( !started )
-	{
 		next = getenv( "RHL_TEST_COMMANDS" );
-		if( !next )
-			next = RPi_MeasureScript();
-	}
 	started = true;
-	if( rpi_measuring && cls.state == ca_active && frame % 30 == 0 )
-		CL_CenterPrint( "MEASURING: PLEASE WAIT, IT TAKES HALF A MINUTE", 0.25f );
 
 	while( next && *next && Q_atoi( next ) <= frame )
 	{
@@ -418,9 +348,7 @@ static void RPi_TestCommands( void )
 		end = Q_strchr( cmd, ';' );
 		Q_strncpy( buf, cmd, end ? Q_min( sizeof( buf ), end - cmd + 1 ) : sizeof( buf ));
 		Con_Printf( "frame %d: %s\n", frame, buf );
-		if( !Q_strcmp( buf, "measured" ))
-			RPi_MeasureDone();
-		else Cbuf_AddTextf( "%s\n", buf );
+		Cbuf_AddTextf( "%s\n", buf );
 		next = end ? end + 1 : NULL;
 	}
 }

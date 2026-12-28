@@ -1428,7 +1428,6 @@ qboolean GAME_EXPORT R_Init( void )
 	}
 
 	R_InitImages();
-	R_InitSpans();
 	// init draw stack
 	tr.draw_list = &tr.draw_stack[0];
 	tr.draw_stack_pos = 0;
@@ -1445,7 +1444,6 @@ qboolean GAME_EXPORT R_Init( void )
 
 void GAME_EXPORT R_Shutdown( void )
 {
-	gEngfuncs.Cmd_RemoveCommand( "r_measure" );
 	R_ShutdownSpans();
 	R_ShutdownScan();
 	R_ShutdownImages();

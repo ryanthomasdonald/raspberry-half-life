@@ -49,26 +49,30 @@ isn't free: update 18 was slower as a whole (1.3% of the frames too slow, 0.9% b
 update 19 has none of it, only the winners.
 
 Update 20 leaves out the black ends of lightning and glows (`R_TrimRow`): 24 to 29% of
-their pixels when arriving on Xen, for the same picture. And it asks the Pi all the rest
-at once, instead of one idea for each update: `scripts/measure.txt` (in the `engine`
-folder on the card with `RHL_MEASURE=1 scripts/engine-update.sh`) loads two maps at the
-first start, and `r_measure` draws the walls of six views in 16 ways, on all cores
-(`ref/soft/r_measure.h`): without texture, picture or depth, on fewer cores, and with the
-next lines' texels asked for early. The table, with the processor's counters and what the
-memory itself can do, is in `slow-frames.txt`.
+their pixels when arriving on Xen, for the same picture.
 
-What it said (a Pi 4, walls of 0.58 million pixels, ms): on 1, 2, 3 and 4 cores 4.18, 2.66,
-2.29 and 2.26. **The memory is full with three cores.** (Four of them write 3 GB/s at best;
-that is what walls are held up by, though the third row of the table above was read
-otherwise at first.) Without texture 2.09, without depth 1.69, without the picture 1.33:
-what costs is writing. Asking for texels early (`prfm`): 2.34 to 2.49, dropped. And 40% of
-the picture's memory is fetched before it is written over.
+Then the Pi was asked everything at once, instead of one idea for each update: updates 20
+and 21 (commits 6ff8b21 and abe1852) had a self-test, `ref/soft/r_measure.h`, that loaded
+two maps at the first start and drew the walls of six views in 16 and 17 ways, with the
+processor's counters. Take it from there if there are questions again. The answers, ms:
 
-Update 21 therefore works out the world's depth only where something is drawn in front of
-it, in blocks of 32 pixels (`R_WorldDepth`): 60 to 99% less in the cascade. Not yet proven
-on a Pi: until then it takes turns with the old way, 8 frames each, and `slow-frames.txt`
-has whole frames of both. `r_measure` now has 17 ways of writing: past the cache (`stnp`),
-claimed first (`dc zva`), a line at a time.
+| 0.58 million pixels of wall | | 1.02 million pixels of wall | |
+|---|---|---|---|
+| as it was, on 1, 2 cores | 4.18, 2.66 | as it was, on 3, 4 cores | 4.22, 3.87 |
+| on 3, 4 cores | 2.29, 2.26 | without depth | 3.30 |
+| without texture | 2.09 | depth after the picture | 3.93 |
+| without depth | 1.69 | picture written past the cache (`stnp`) | 3.79 |
+| without the picture | 1.33 | claimed first (`dc zva`) | 3.86 |
+| texels asked for early (`prfm`, 7 ways) | 2.34 to 2.49 | a line in the cache, then stored whole | 3.36 |
+| | | the same without depth | 2.62 |
+| | | **the same, stored past the cache** | **2.42** |
+
+**The memory is full with three cores** (four of them write 3 GB/s at best), and what costs
+is writing. So update 22 draws a line of the world into the cache and stores it whole
+(`R_StoreLine`), and works out the world's depth only where something is drawn in front of
+it, in blocks of 32 pixels (`R_WorldDepth`): 60 to 99% less in the cascade. The second of
+these is proven in play, 8 frames each way in turn: 9.16 ms a frame instead of 9.53, and 13
+of 3483 frames too slow instead of 27 of 3497. The first only in the self-test so far.
 
 A trap: copies of `build-arm` keep the path of the original, and never rebuild. Give
 `scripts/arm-run.sh` a new `RHL_ARM_BUILD` instead.

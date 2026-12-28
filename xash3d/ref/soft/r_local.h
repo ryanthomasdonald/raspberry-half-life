@@ -920,7 +920,6 @@ void R_RunJob( void (*job)( void *arg ), void *arg );
 void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalvert_t *c );
 void R_FlushSpans( void );
 void R_KickSpans( void );
-void R_InitSpans( void );
 void R_NoWorldDepth( void );
 void R_FinishSpans( unsigned int batch );
 

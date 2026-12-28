@@ -1,1 +1,0 @@
-60:map c1a0e;300:r_measure;306:+left;330:-left;336:r_measure;342:+left;372:-left;378:r_measure;384:map c2a5;624:r_measure;630:+left;660:-left;666:r_measure;672:+left;702:-left;708:r_measure;716:measured;720:disconnect
