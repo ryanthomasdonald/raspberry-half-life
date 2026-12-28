@@ -185,14 +185,6 @@ void listdirectory( stringlist_t *list, const char *path, qboolean dirs_only )
 	struct dirent *entry;
 	while(( entry = readdir( dir )))
 	{
-#if XASH_RPI
-		// a Mac leaves a "._name" beside every file it copies to the card (and
-		// .DS_Store files). They look like maps, wads and saves, and the engine
-		// won't open a name that starts with a dot: never see them
-		if( !strncmp( entry->d_name, "._", 2 ) || !strcmp( entry->d_name, ".DS_Store" ))
-			continue;
-#endif // XASH_RPI
-
 #if HAVE_DIRENT_D_TYPE
 		if( dirs_only && entry->d_type != DT_DIR && entry->d_type != DT_LNK && entry->d_type != DT_UNKNOWN )
 			continue;
@@ -408,22 +400,22 @@ file_t *FS_SysOpen( const char *filepath, const char *mode )
 	}
 
 #if XASH_RPI
-	char *write_path = NULL;
+	char *write_temp = NULL, *write_path = NULL;
 	qboolean write_guard = false;
-	const char *scratch = FBitSet( opt, O_CREAT ) ? CG_ScratchDir() : NULL;
 
-	if( fd < 0 && FBitSet( opt, O_CREAT ) && !( scratch && !Q_strncmp( filepath, scratch, Q_strlen( scratch ))))
+	if( fd < 0 && FBitSet( opt, O_CREAT ))
 	{
-		if( mode[0] == 'w' && ( fd = CG_OpenWrite( filepath )) >= 0 )
+		CG_Begin();
+		write_guard = true;
+
+		if( mode[0] == 'w' && mod == O_WRONLY && CG_Atomic( filepath ))
 		{
+			char temp[MAX_SYSPATH + 16];
+
+			CG_TempName( filepath, temp, sizeof( temp ));
+			write_temp = strdup( temp );
 			write_path = strdup( filepath );
-			memfile = true;
-		}
-		else
-		{
-			CG_Settle( filepath );
-			CG_Begin();
-			write_guard = true;
+			filepath = write_temp;
 		}
 	}
 #endif // XASH_RPI
@@ -443,6 +435,7 @@ file_t *FS_SysOpen( const char *filepath, const char *mode )
 			Con_Printf( S_ERROR "%s: can't open file %s: %s\n", __func__, filepath, strerror( errno ));
 
 #if XASH_RPI
+		free( write_temp );
 		free( write_path );
 		if( write_guard )
 			CG_End();
@@ -452,6 +445,7 @@ file_t *FS_SysOpen( const char *filepath, const char *mode )
 
 	file = (file_t *)Mem_Calloc( fs_mempool, sizeof( *file ));
 #if XASH_RPI
+	file->write_temp = write_temp;
 	file->write_path = write_path;
 	file->write_guard = write_guard;
 #endif // XASH_RPI

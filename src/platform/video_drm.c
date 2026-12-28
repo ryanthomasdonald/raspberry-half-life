@@ -16,17 +16,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <drm_fourcc.h>
-#include <linux/dma-buf.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 
@@ -52,41 +49,10 @@ static struct {
     int modes;
     int buffered;               /* frames go through present_queue */
     rs_fit fit;
-    int true_colour;            /* frames are XRGB8888, not 8-bit */
+    const uint32_t *lut16;      /* 16-bit frames: their colours */
     const uint32_t *ov;         /* buffered: the overlay, for pq_submit */
     int ow, oh;
 } V = { .fd = -1 };
-
-static struct {
-    int on;
-    uint32_t plane, ovplane;
-    /* properties of each plane, by name */
-    struct plane_props {
-        uint32_t fb_id, crtc_id, src_x, src_y, src_w, src_h, crtc_x, crtc_y, crtc_w, crtc_h;
-        uint32_t filter;
-        uint64_t nearest, smooth;
-    } p, o;
-    dumb_buf buf[2], ov[2];
-    int back, ovback;
-    const uint32_t *panel;      /* what rv_set_overlay said */
-    int pw, ph;
-    int panel_new;              /* it changed since it was copied */
-    int panel_shown;            /* index into ov[], or -1 */
-    int panel_pending;          /* the plane must be set again */
-    int fails;
-} H;
-
-#define DIRECT_BUFS 3
-static struct {                 /* rv_frame */
-    int on, tried, back;
-    dumb_buf buf[DIRECT_BUFS];
-    int dmabuf[DIRECT_BUFS];
-} D;
-
-static void hw_setup(void);
-static void hw_stop(void);
-static int hw_present(const uint32_t *src);
-static void direct_free(void);
 
 static void show_frame(const uint8_t *src, const uint32_t pal[256],
                        const uint32_t *ov, int ow, int oh);
@@ -276,7 +242,7 @@ static int open_card(const char *path, int quiet_if_missing)
     return fd;
 }
 
-static int create_buf_format(dumb_buf *b, int w, int h, uint32_t format)
+static int create_buf(dumb_buf *b, int w, int h)
 {
     struct drm_mode_create_dumb creq = { .width = w, .height = h, .bpp = 32 };
     if (drmIoctl(V.fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq) < 0)
@@ -287,7 +253,7 @@ static int create_buf_format(dumb_buf *b, int w, int h, uint32_t format)
 
     uint32_t handles[4] = { b->handle }, pitches[4] = { b->pitch },
              offsets[4] = { 0 };
-    if (drmModeAddFB2(V.fd, w, h, format, handles, pitches,
+    if (drmModeAddFB2(V.fd, w, h, DRM_FORMAT_XRGB8888, handles, pitches,
                       offsets, &b->fb_id, 0) < 0)
         return -1;
 
@@ -301,11 +267,6 @@ static int create_buf_format(dumb_buf *b, int w, int h, uint32_t format)
         return -1;
     }
     return 0;
-}
-
-static int create_buf(dumb_buf *b, int w, int h)
-{
-    return create_buf_format(b, w, h, DRM_FORMAT_XRGB8888);
 }
 
 static void destroy_buf(dumb_buf *b)
@@ -364,7 +325,7 @@ int rv_init(const rv_config *cfg)
         rot = ph > pw ? 90 : 0; /* portrait panel -> play in landscape */
 
     V.fit = cfg->fit;
-    V.true_colour = cfg->true_colour;
+    V.lut16 = cfg->lut16;
     if (rs_setup(&V.sc, cfg->src_w, cfg->src_h, pw, ph, (rs_rotation)rot,
                  cfg->fit) < 0) {
         fprintf(stderr, "video: bad scaler setup (rotation %d)\n", rot);
@@ -376,7 +337,7 @@ int rv_init(const rv_config *cfg)
          * helpers take the others */
         int n = rs_bands_from_env();
         rs_set_bands(&V.sc, n > 1 ? n - 1 : 1);
-        V.buffered = pq_start(show_frame, cfg->src_w, cfg->src_h, V.true_colour ? 4 : 1) == 0;
+        V.buffered = pq_start(show_frame, cfg->src_w, cfg->src_h, V.lut16 ? 2 : 1) == 0;
     } else
         rs_set_bands(&V.sc, rs_bands_from_env());
     printf("video: scaling in %d band(s)%s\n", V.sc.bands,
@@ -400,8 +361,6 @@ int rv_init(const rv_config *cfg)
     }
     V.back = 1;
     V.vsync = cfg->vsync;
-
-    hw_setup();
 
     /* Greyscale until the game installs a real palette. */
     for (int i = 0; i < 256; i++)
@@ -433,8 +392,6 @@ void rv_get_info(rv_info *info)
     info->preferred = (V.mode.type & DRM_MODE_TYPE_PREFERRED) != 0;
     info->modes = V.modes;
     info->vsync = V.vsync;
-    info->hardware = H.on;
-    info->no_copy = H.on && D.on;
     snprintf(info->monitor, sizeof(info->monitor), "%s", V.monitor);
 }
 
@@ -506,17 +463,6 @@ void rv_set_overlay(const uint32_t *ov, int w, int h)
         return;
     }
     rs_set_overlay(&V.sc, ov, w, h);
-    if (H.panel != ov || H.pw != w || H.ph != h) {
-        H.panel = ov;
-        H.pw = w;
-        H.ph = h;
-        H.panel_new = 1;
-    }
-}
-
-void rv_overlay_changed(void)
-{
-    H.panel_new = 1;
 }
 
 void rv_wait_ready(void)
@@ -535,423 +481,11 @@ void rv_wait_ready(void)
 
 static void flip(dumb_buf *b);
 
-/* ---------------------------------------------------- hardware scaling */
-
-/* The Pi's display chip (the HVS) enlarges a picture by itself, on its way to
- * the screen. By a whole number, with its "nearest neighbour" filter, that is
- * exactly what int_band() draws: but instead of 1.9 million screen pixels a
- * frame, only the game's own 480,000 are written. The stats panel becomes a
- * second plane over it, and is only copied when it changes.
- *
- * By any other number (1280x800 on 1920x1200) it is smoothed, with the chip's own
- * filter (Mitchell-Netravali on the vc4): a little softer than scale.c's, which
- * took a Pi 4 10.5 ms a frame, on all four cores.
- *
- * Only unrotated, with vsync and unbuffered: everything else, and any screen or
- * driver that refuses, is drawn by scale.c as ever. */
-
-/* the picture is a whole number of times larger each way */
-static int hw_exact(void)
-{
-    return V.sc.img_w % V.sc.src_w == 0 && V.sc.img_h % V.sc.src_h == 0;
-}
-
-
-/* The ids of a plane's properties; 0 if it lacks one we need. */
-static int hw_props(uint32_t plane, struct plane_props *p, uint64_t *type)
-{
-    memset(p, 0, sizeof(*p));
-    drmModeObjectProperties *props = drmModeObjectGetProperties(V.fd, plane, DRM_MODE_OBJECT_PLANE);
-    if (!props)
-        return 0;
-    for (uint32_t i = 0; i < props->count_props; i++) {
-        drmModePropertyRes *r = drmModeGetProperty(V.fd, props->props[i]);
-        if (!r)
-            continue;
-        static const struct { const char *name; size_t at; } NAMES[] = {
-            { "FB_ID", offsetof(struct plane_props, fb_id) },
-            { "CRTC_ID", offsetof(struct plane_props, crtc_id) },
-            { "SRC_X", offsetof(struct plane_props, src_x) },
-            { "SRC_Y", offsetof(struct plane_props, src_y) },
-            { "SRC_W", offsetof(struct plane_props, src_w) },
-            { "SRC_H", offsetof(struct plane_props, src_h) },
-            { "CRTC_X", offsetof(struct plane_props, crtc_x) },
-            { "CRTC_Y", offsetof(struct plane_props, crtc_y) },
-            { "CRTC_W", offsetof(struct plane_props, crtc_w) },
-            { "CRTC_H", offsetof(struct plane_props, crtc_h) },
-        };
-        for (size_t k = 0; k < sizeof(NAMES) / sizeof(NAMES[0]); k++)
-            if (strcmp(r->name, NAMES[k].name) == 0)
-                *(uint32_t *)((char *)p + NAMES[k].at) = r->prop_id;
-        if (strcmp(r->name, "type") == 0)
-            *type = props->prop_values[i];
-        if (strcmp(r->name, "SCALING_FILTER") == 0)
-            for (int e = 0; e < r->count_enums; e++)
-                if (strcmp(r->enums[e].name, "Nearest Neighbor") == 0) {
-                    p->filter = r->prop_id;
-                    p->nearest = r->enums[e].value;
-                } else if (strcmp(r->enums[e].name, "Default") == 0)
-                    p->smooth = r->enums[e].value;
-        drmModeFreeProperty(r);
-    }
-    drmModeFreeObjectProperties(props);
-    return p->fb_id && p->crtc_id && p->src_x && p->src_y && p->src_w && p->src_h &&
-           p->crtc_x && p->crtc_y && p->crtc_w && p->crtc_h;
-}
-
-static int hw_has_format(const drmModePlane *pl, uint32_t format)
-{
-    for (uint32_t i = 0; i < pl->count_formats; i++)
-        if (pl->formats[i] == format)
-            return 1;
-    return 0;
-}
-
-/* Our screen's own plane, and one to put over it. */
-static int hw_find_planes(void)
-{
-    int crtc = -1;
-    drmModeRes *res = drmModeGetResources(V.fd);
-    if (!res)
-        return -1;
-    for (int i = 0; i < res->count_crtcs; i++)
-        if (res->crtcs[i] == V.crtc_id)
-            crtc = i;
-    drmModeFreeResources(res);
-    drmModePlaneRes *planes = crtc < 0 ? NULL : drmModeGetPlaneResources(V.fd);
-    if (!planes)
-        return -1;
-    H.plane = H.ovplane = 0;
-    for (uint32_t i = 0; i < planes->count_planes; i++) {
-        drmModePlane *pl = drmModeGetPlane(V.fd, planes->planes[i]);
-        if (!pl)
-            continue;
-        struct plane_props p;
-        uint64_t type = DRM_PLANE_TYPE_CURSOR;
-        if ((pl->possible_crtcs & (1u << crtc)) && hw_props(pl->plane_id, &p, &type)) {
-            /* (the primary one is the one showing our buffer now, if there
-             * are several that could) */
-            if (type == DRM_PLANE_TYPE_PRIMARY && p.filter &&
-                (!H.plane || pl->crtc_id == V.crtc_id)) {
-                H.plane = pl->plane_id;
-                H.p = p;
-            } else if (type == DRM_PLANE_TYPE_OVERLAY && !H.ovplane && !pl->crtc_id &&
-                       hw_has_format(pl, DRM_FORMAT_ARGB8888)) {
-                H.ovplane = pl->plane_id;
-                H.o = p;
-            }
-        }
-        drmModeFreePlane(pl);
-    }
-    drmModeFreePlaneResources(planes);
-    return H.plane && H.ovplane ? 0 : -1;
-}
-
-static void hw_set_plane(drmModeAtomicReq *r, uint32_t plane, const struct plane_props *p,
-                         uint32_t fb, int sw, int sh, int x, int y, int w, int h)
-{
-#define SET(prop, v) drmModeAtomicAddProperty(r, plane, p->prop, (uint64_t)(v))
-    SET(fb_id, fb);
-    SET(crtc_id, fb ? V.crtc_id : 0);
-    SET(src_x, 0);
-    SET(src_y, 0);
-    SET(src_w, (uint64_t)sw << 16);
-    SET(src_h, (uint64_t)sh << 16);
-    SET(crtc_x, x);
-    SET(crtc_y, y);
-    SET(crtc_w, w);
-    SET(crtc_h, h);
-#undef SET
-}
-
-static int hw_commit(uint32_t fb, uint32_t flags)
-{
-    drmModeAtomicReq *r = drmModeAtomicAlloc();
-    if (!r)
-        return -ENOMEM;
-    hw_set_plane(r, H.plane, &H.p, fb, V.sc.src_w, V.sc.src_h, V.sc.off_x, V.sc.off_y,
-                 V.sc.img_w, V.sc.img_h);
-    drmModeAtomicAddProperty(r, H.plane, H.p.filter, hw_exact() ? H.p.nearest : H.p.smooth);
-    if (H.panel_pending) {
-        if (H.panel_shown >= 0)
-            hw_set_plane(r, H.ovplane, &H.o, H.ov[H.panel_shown].fb_id, H.pw, H.ph,
-                         V.sc.off_x + V.sc.img_w - H.pw, V.sc.off_y, H.pw, H.ph);
-        else
-            hw_set_plane(r, H.ovplane, &H.o, 0, 0, 0, 0, 0, 0, 0);
-    }
-    int e = drmModeAtomicCommit(V.fd, r, flags, NULL);
-    drmModeAtomicFree(r);
-    return e;
-}
-
-static void hw_free(void)
-{
-    for (int i = 0; i < 2; i++) {
-        destroy_buf(&H.buf[i]);
-        destroy_buf(&H.ov[i]);
-    }
-    H.on = 0;
-    H.panel = NULL;
-    H.panel_shown = -1;
-    H.panel_pending = 0;
-}
-
-/* Turn it on, if everything it needs is there (called after each change of
- * size too). */
-static void hw_setup(void)
-{
-    const char *e = getenv("RHL_HW_SCALE");
-    const char *why = NULL;
-
-    hw_free();
-    if (e && *e && atoi(e) == 0)
-        return;
-    if (!V.true_colour || V.buffered || !V.vsync || V.sc.rotation != RS_ROTATE_0)
-        return;
-    if (e && atoi(e) == 2 && !hw_exact())
-        return;
-
-    if (drmSetClientCap(V.fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) < 0 ||
-        drmSetClientCap(V.fd, DRM_CLIENT_CAP_ATOMIC, 1) < 0)
-        why = "no atomic modesetting";
-    else if (hw_find_planes() < 0)
-        why = "no planes for it";
-    for (int i = 0; i < 2 && !why; i++)
-        if (create_buf_format(&H.buf[i], V.sc.src_w, V.sc.src_h, DRM_FORMAT_XRGB8888) < 0)
-            why = "no memory for it";
-    if (!why) {
-        memset(H.buf[0].map, 0, H.buf[0].size);
-        int r = hw_commit(H.buf[0].fb_id, DRM_MODE_ATOMIC_TEST_ONLY);
-        if (r < 0)
-            why = strerror(-r);
-    }
-    if (why) {
-        printf("video: the display chip can't scale this (%s): the CPU does\n", why);
-        hw_free();
-        return;
-    }
-    H.on = 1;
-    H.back = 0;
-    H.fails = 0;
-    printf("video: %dx%d scaled to %dx%d by the display chip (%s)\n", V.sc.src_w, V.sc.src_h,
-           V.sc.img_w, V.sc.img_h, hw_exact() ? "exact" : "smooth");
-}
-
-/* Back to scale.c, with the whole screen as one picture. */
-static void hw_stop(void)
-{
-    if (!H.on)
-        return;
-    wait_flip();
-    H.panel_shown = -1;
-    if (H.ov[0].map) {
-        drmModeAtomicReq *r = drmModeAtomicAlloc();
-        if (r) {
-            hw_set_plane(r, H.ovplane, &H.o, 0, 0, 0, 0, 0, 0, 0);
-            drmModeAtomicCommit(V.fd, r, 0, NULL);
-            drmModeAtomicFree(r);
-        }
-    }
-    drmModeSetCrtc(V.fd, V.crtc_id, V.buf[V.back ^ 1].fb_id, 0, 0, &V.conn_id, 1, &V.mode);
-    hw_free();
-}
-
-/* The panel's picture, if it changed: into the buffer that isn't shown. */
-static void hw_panel(void)
-{
-    const int want = H.panel && H.pw > 0 && H.ph > 0;
-
-    if (!want) {
-        if (H.panel_shown >= 0) {
-            H.panel_shown = -1;
-            H.panel_pending = 1;
-        }
-        return;
-    }
-    if (!H.panel_new && H.panel_shown >= 0)
-        return;
-    dumb_buf *b = &H.ov[H.ovback];
-    if (!b->map || (int)(b->pitch / 4) < H.pw || b->size / b->pitch < (uint64_t)H.ph) {
-        destroy_buf(b);         /* (not on screen: the other one is) */
-        if (create_buf_format(b, H.pw + 32, H.ph + 32, DRM_FORMAT_ARGB8888) < 0)
-            return;
-    }
-    for (int y = 0; y < H.ph; y++)
-        memcpy((uint8_t *)b->map + (size_t)y * b->pitch, H.panel + (size_t)y * H.pw,
-               sizeof(uint32_t) * (size_t)H.pw);
-    H.panel_shown = H.ovback;
-    H.ovback ^= 1;
-    H.panel_new = 0;
-    H.panel_pending = 1;
-}
-
-/* ---------------------------------------------------------- without a copy */
-
-/*
- * "Dumb" buffers are not cached: writing to them is fine, but what is drawn over
- * (glass, smoke, the HUD) has to be read first, and that is very slow. So a frame is
- * drawn in ordinary memory, and copied: on a Pi 4 that took 1.6 ms of every frame at
- * 960x600. The kernel's "dma-buf heap" has memory that is cached, and in one piece,
- * as the display chip wants it. What is left to do is to write out what is still in
- * the caches (DMA_BUF_IOCTL_SYNC) before the chip reads it.
- *
- * Three of them: one on screen, one waiting for the next vertical blank, and one to
- * draw in.
- */
-struct heap_alloc { uint64_t len; uint32_t fd, fd_flags; uint64_t heap_flags; };
-#define HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct heap_alloc) /* linux/dma-heap.h: newer than the toolchain */
-
-static int direct_sync(int i, uint64_t when)
-{
-    struct dma_buf_sync s = { .flags = when | DMA_BUF_SYNC_WRITE };
-    int r;
-
-    do
-        r = ioctl(D.dmabuf[i], DMA_BUF_IOCTL_SYNC, &s);
-    while (r < 0 && (errno == EINTR || errno == EAGAIN));
-    return r;
-}
-
-static void direct_free(void)
-{
-    for (int i = 0; i < DIRECT_BUFS; i++) {
-        dumb_buf *b = &D.buf[i];
-
-        if (b->fb_id)
-            drmModeRmFB(V.fd, b->fb_id);
-        if (b->map)
-            munmap(b->map, b->size);
-        if (b->handle) {
-            struct drm_gem_close c = { .handle = b->handle };
-            drmIoctl(V.fd, DRM_IOCTL_GEM_CLOSE, &c);
-        }
-        if (D.tried && D.dmabuf[i] >= 0)
-            close(D.dmabuf[i]);
-    }
-    memset(&D, 0, sizeof(D));
-}
-
-static int direct_open_heap(void)
-{
-    static const char *const names[] = { "linux,cma", "default_cma_region", "reserved" };
-
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-        char path[64];
-        snprintf(path, sizeof(path), "/dev/dma_heap/%s", names[i]);
-        int fd = open(path, O_RDWR | O_CLOEXEC);
-        if (fd >= 0)
-            return fd;
-    }
-    return -1;
-}
-
-static const char *direct_create(int heap, int i)
-{
-    dumb_buf *b = &D.buf[i];
-    const int w = V.sc.src_w, h = V.sc.src_h;
-    struct heap_alloc a = { .fd_flags = O_RDWR | O_CLOEXEC };
-
-    b->pitch = (uint32_t)w * 4;
-    b->size = ((uint64_t)b->pitch * h + 4095) & ~4095ull;
-    a.len = b->size;
-    if (ioctl(heap, HEAP_IOCTL_ALLOC, &a) < 0)
-        return "no memory for it";
-    D.dmabuf[i] = (int)a.fd;
-    b->map = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, D.dmabuf[i], 0);
-    if (b->map == MAP_FAILED) {
-        b->map = NULL;
-        return "its memory can't be mapped";
-    }
-    if (drmPrimeFDToHandle(V.fd, D.dmabuf[i], &b->handle) < 0)
-        return "the display won't take its memory";
-    uint32_t handles[4] = { b->handle }, pitches[4] = { b->pitch }, offsets[4] = { 0 };
-    if (drmModeAddFB2(V.fd, w, h, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &b->fb_id, 0) < 0)
-        return "the display won't show its memory";
-    if (direct_sync(i, DMA_BUF_SYNC_START) < 0)
-        return "its caches can't be written out";
-    memset(b->map, 0, b->size);
-    return NULL;
-}
-
-static void direct_setup(void)
-{
-    const char *e = getenv("RHL_NO_COPY"), *why = NULL;
-
-    D.tried = 1;
-    for (int i = 0; i < DIRECT_BUFS; i++)
-        D.dmabuf[i] = -1;
-    if (e && *e && atoi(e) == 0)
-        return;
-
-    int heap = direct_open_heap();
-    if (heap < 0)
-        why = "no dma-buf heap";
-    for (int i = 0; i < DIRECT_BUFS && !why; i++)
-        why = direct_create(heap, i);
-    if (heap >= 0)
-        close(heap);
-    if (!why) {
-        int r = hw_commit(D.buf[0].fb_id, DRM_MODE_ATOMIC_TEST_ONLY);
-        if (r < 0)
-            why = strerror(-r);
-    }
-    if (why) {
-        printf("video: frames are copied to the display (%s)\n", why);
-        direct_free();
-        D.tried = 1;
-        for (int i = 0; i < DIRECT_BUFS; i++)
-            D.dmabuf[i] = -1;
-        return;
-    }
-    D.on = 1;
-    printf("video: frames are drawn straight into the display's memory\n");
-}
-
-uint32_t *rv_frame(void)
-{
-    if (V.fd < 0 || !V.true_colour)
-        return NULL;
-    if (!D.tried && H.on)
-        direct_setup();
-    return D.on ? D.buf[D.back].map : NULL;
-}
-
-/* A frame: 0, or -1 if it couldn't be shown this way. */
-static int hw_present(const uint32_t *src)
-{
-    const int direct = D.on && src == D.buf[D.back].map;
-    dumb_buf *b = direct ? &D.buf[D.back] : &H.buf[H.back];
-
-    if (direct)
-        direct_sync(D.back, DMA_BUF_SYNC_END);
-    else
-        rs_copy32(&V.sc, b->map, b->pitch, src, V.sc.src_w, V.sc.src_h);
-    hw_panel();
-    int e = hw_commit(b->fb_id, DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT);
-    if (e < 0) {
-        if (++H.fails < 3 && e == -EBUSY)
-            return 0;           /* (a frame dropped) */
-        fprintf(stderr, "video: the display chip refused a frame (%s): the CPU scales from now on\n",
-                strerror(-e));
-        hw_stop();
-        return -1;
-    }
-    H.fails = 0;
-    H.panel_pending = 0;
-    V.flip_pending = 1;
-    if (direct) {               /* (the frame before is still on screen) */
-        D.back = (D.back + 1) % DIRECT_BUFS;
-        direct_sync(D.back, DMA_BUF_SYNC_START);
-    } else
-        H.back ^= 1;
-    return 0;
-}
-
-/* A frame in the game's own pixels. */
+/* A frame in the game's own pixels: 8-bit, or 16-bit with V.lut16. */
 static void blit(dumb_buf *b, const uint8_t *src, const uint32_t pal[256])
 {
-    if (V.true_colour)
-        rs_blit32(&V.sc, b->map, b->pitch, (const uint32_t *)(const void *)src);
+    if (V.lut16)
+        rs_blit16(&V.sc, b->map, b->pitch, (const uint16_t *)(const void *)src, V.lut16);
     else
         rs_blit(&V.sc, b->map, b->pitch, src, pal);
 }
@@ -973,7 +507,7 @@ static void show_frame(const uint8_t *src, const uint32_t pal[256],
     flip(b);
 }
 
-void rv_present(const void *src)
+void rv_present(const uint8_t *src)
 {
     if (V.fd < 0)
         return;
@@ -986,13 +520,6 @@ void rv_present(const void *src)
     double t0 = now_s();
     wait_flip();
     double t1 = now_s();
-    if (H.on && hw_present(src) == 0) {
-        pthread_mutex_lock(&T_lock);
-        T.wait_present += t1 - t0;
-        T.scale += now_s() - t1;
-        pthread_mutex_unlock(&T_lock);
-        return;
-    }
     dumb_buf *b = &V.buf[V.back];
     blit(b, src, V.pal);
     pthread_mutex_lock(&T_lock);
@@ -1002,14 +529,18 @@ void rv_present(const void *src)
     flip(b);
 }
 
+void rv_present16(const uint16_t *src)
+{
+    if (V.lut16)
+        rv_present((const uint8_t *)src);
+}
+
 void rv_present32(const uint32_t *src)
 {
     if (V.fd < 0)
         return;
     pq_drain();         /* (buffered: the presenter's frame first) */
     wait_flip();
-    if (H.on && hw_present(src) == 0)
-        return;
     dumb_buf *b = &V.buf[V.back];
     rs_blit32(&V.sc, b->map, b->pitch, src);
     flip(b);
@@ -1035,8 +566,6 @@ void rv_shutdown(void)
     pq_stop();
     V.buffered = 0;
     wait_flip();
-    hw_stop();
-    direct_free();
     if (V.saved_crtc) {
         drmModeSetCrtc(V.fd, V.saved_crtc->crtc_id, V.saved_crtc->buffer_id,
                        V.saved_crtc->x, V.saved_crtc->y, &V.conn_id, 1,
@@ -1063,8 +592,6 @@ int rv_resize(int src_w, int src_h, int fit)
     pq_stop();                  /* (its frames are the old size) */
     V.buffered = 0;
     wait_flip();
-    hw_stop();
-    direct_free();
     rs_free(&V.sc);
     V.sc = n;
     V.fit = f;
@@ -1073,8 +600,7 @@ int rv_resize(int src_w, int src_h, int fit)
     for (int i = 0; i < 2; i++)  /* new borders */
         rs_clear(&V.sc, V.buf[i].map, V.buf[i].pitch, 0xff000000u);
     if (buffered)
-        V.buffered = pq_start(show_frame, src_w, src_h, V.true_colour ? 4 : 1) == 0;
-    hw_setup();
+        V.buffered = pq_start(show_frame, src_w, src_h, V.lut16 ? 2 : 1) == 0;
     return 0;
 }
 
@@ -1083,9 +609,5 @@ void rv_set_vsync(int on)
     if (V.fd < 0)
         return;
     wait_flip();
-    if (!on)
-        hw_stop();              /* (it always waits for the screen) */
     V.vsync = on != 0;
-    if (on && !H.on)
-        hw_setup();
 }

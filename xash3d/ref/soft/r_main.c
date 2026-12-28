@@ -57,6 +57,7 @@ int r_viewcluster, r_oldviewcluster;
 
 CVAR_DEFINE_AUTO( sw_clearcolor, "48999", 0, "screen clear color" );
 CVAR_DEFINE_AUTO( sw_drawflat, "0", FCVAR_CHEAT, "" );
+CVAR_DEFINE_AUTO( sw_draworder, "0", FCVAR_CHEAT, "" );
 CVAR_DEFINE_AUTO( sw_maxedges, "32", 0, "" );
 static CVAR_DEFINE_AUTO( sw_maxsurfs, "0", 0, "" );
 CVAR_DEFINE_AUTO( sw_mipscale, "1", FCVAR_GLCONFIG, "nothing" );
@@ -66,7 +67,6 @@ static CVAR_DEFINE_AUTO( sw_waterwarp, "1", FCVAR_GLCONFIG, "nothing" );
 static CVAR_DEFINE_AUTO( sw_notransbrushes, "0", FCVAR_GLCONFIG, "do not apply transparency to water/glasses (faster)" );
 CVAR_DEFINE_AUTO( sw_noalphabrushes, "0", FCVAR_GLCONFIG, "do not draw brush holes (faster)" );
 CVAR_DEFINE_AUTO( r_traceglow, "0", FCVAR_GLCONFIG, "cull flares behind models" );
-CVAR_DEFINE_AUTO( sw_texbudget, "300", 0, "thousands of new texels a frame, before they are drawn half as sharp at first (0: never)" );
 CVAR_DEFINE_AUTO( sw_texfilt, "0", FCVAR_GLCONFIG, "texture dither" );
 static CVAR_DEFINE_AUTO( r_novis, "0", 0, "" );
 
@@ -383,43 +383,6 @@ static float R_GetFarClip( void )
 }
 
 /*
-=============
-R_CullBox
-
-Is all of it out of view? (Upstream's software renderer never asked: whatever was in
-the same part of the world was transformed, lit and clipped away, one triangle after
-another)
-=============
-*/
-qboolean R_CullBox( const vec3_t mins, const vec3_t maxs )
-{
-	// the planes through the edges of the screen, facing inwards
-	for( int i = 0; i < 4; i++ )
-	{
-		const clipplane_t *p = &qfrustum.view_clipplanes[i];
-		float d = -p->dist;
-
-		// the corner that is furthest in
-		for( int j = 0; j < 3; j++ )
-			d += p->normal[j] * ( p->normal[j] > 0.0f ? maxs[j] : mins[j] );
-		if( d < 0.0f )
-			return true;
-	}
-
-	return false;
-}
-
-qboolean R_CullModel( const cl_entity_t *e, const vec3_t absmin, const vec3_t absmax )
-{
-	// (a model shown on its own, in the menu, has another idea of where it is; so has
-	// the weapon in the player's hands)
-	if( e == tr.viewent || !FBitSet( RI.rvp.flags, RF_DRAW_WORLD ))
-		return false;
-
-	return R_CullBox( absmin, absmax );
-}
-
-/*
 ===============
 R_SetupFrustum
 ===============
@@ -548,7 +511,7 @@ static void R_DrawEntitiesOnList( void )
 	tr.blend = 1.0f;
 //	GL_CheckForErrors();
 	// RI.currententity = CL_GetEntityByIndex(0);
-	r_tristyle = TRI_FILL;
+	d_pdrawspans = R_PolysetFillSpans8;
 	GL_SetRenderMode( kRenderNormal );
 	// first draw solid entities
 	for( int i = 0; i < tr.draw_list->num_solid_entities && !FBitSet( RI.rvp.flags, RF_ONLY_CLIENTDRAW ); i++ )
@@ -603,7 +566,7 @@ static void R_DrawEntitiesOnList( void )
 	if( FBitSet( RI.rvp.flags, RF_DRAW_WORLD ))
 		gEngfuncs.pfnDrawNormalTriangles();
 
-	r_tristyle = TRI_ENTITY_BLENDED;
+	d_pdrawspans = R_PolysetDrawSpans8_33;
 	// then draw translucent entities
 	for( int i = 0; i < tr.draw_list->num_trans_entities && !FBitSet( RI.rvp.flags, RF_ONLY_CLIENTDRAW ); i++ )
 	{
@@ -990,7 +953,7 @@ void R_DrawBrushModel( cl_entity_t *pent )
 
 
 	insubmodel = false;
-	R_ScanModel();
+	R_ScanEdges();
 	alphaspans = false;
 }
 
@@ -1040,9 +1003,8 @@ static void R_EdgeDrawing( void )
 	// move brushes to separate list to merge with edges?
 	R_DrawBEntitiesOnList();
 
-	// what is in front, and with what it is drawn
-	R_ScanWorld();
-	R_KickSpans(); // the helpers draw it, while we go on
+	// display all edges
+	R_ScanEdges();
 }
 
 /*
@@ -1052,28 +1014,14 @@ R_MarkLeaves
 */
 static void R_MarkLeaves( void )
 {
-	static vec3_t seen_from;
-	static byte   seen[sizeof( RI.visbytes )];
-	const qboolean fresh = r_viewcluster == -1 || r_oldviewcluster == -1 || r_novis.value;
-
-	if( !fresh && r_oldviewcluster == r_viewcluster && VectorCompare( seen_from, RI.rvp.vieworigin ))
+	if( r_oldviewcluster == r_viewcluster && !r_novis.value && r_viewcluster != -1 )
 		return;
 
-	r_oldviewcluster = r_viewcluster;
-	VectorCopy( RI.rvp.vieworigin, seen_from );
-
-	// What is visible from around here, not only from this very point: the maps' own
-	// data leaves out walls that are in plain sight from some corners (c4a1b: a hole in
-	// a rock, and gone one unit further). It depends on where we are in the leaf, too:
-	// upstream asked when entering it, and within 0.1 units
-	gEngfuncs.R_FatPVS( RI.rvp.vieworigin, Q_max( r_pvs_radius->value, 8.0f ), RI.visbytes, false, r_novis.value != 0.0f );
-	if( !fresh && !memcmp( seen, RI.visbytes, sizeof( seen )))
-		return;
-
-	memcpy( seen, RI.visbytes, sizeof( seen ));
 	tr.visframecount++;
+	r_oldviewcluster = r_viewcluster;
 
-	const byte *vis = RI.visbytes;
+	gEngfuncs.R_FatPVS( RI.rvp.vieworigin, r_pvs_radius->value, RI.visbytes, false, false );
+	byte *vis = RI.visbytes;
 
 	for( int i = 0; i < WORLDMODEL->numleafs; i++ )
 	{
@@ -1109,8 +1057,6 @@ void GAME_EXPORT R_RenderScene( void )
 
 	// begin a new frame
 	tr.framecount++;
-	r_newtexels = 0;
-	R_DiscardSpans(); // (left by an error)
 
 	if( tr.map_unload )
 	{
@@ -1122,7 +1068,6 @@ void GAME_EXPORT R_RenderScene( void )
 	R_SetupFrustum();
 	R_SetupFrame();
 
-	memcpy( r_framedlights, gp_dlights, sizeof( r_framedlights ));
 	tr.dlightframecount = R_PushDlights( WORLDMODEL, tr.framecount );
 	R_SetupModelviewMatrix( RI.worldviewMatrix );
 	R_SetupProjectionMatrix( RI.projectionMatrix );
@@ -1142,7 +1087,7 @@ void GAME_EXPORT R_RenderScene( void )
 
 	R_DrawEntitiesOnList();
 
-	R_FlushSpans();
+//	R_DrawWaterSurfaces();
 
 //	R_EndGL();
 }
@@ -1163,7 +1108,6 @@ R_BeginFrame
 void GAME_EXPORT R_BeginFrame( qboolean clearScene )
 {
 	R_Set2DMode( true );
-	r_smalltexels = 0;
 
 	// draw buffer stuff
 	// pglDrawBuffer( GL_BACK );
@@ -1274,7 +1218,7 @@ void GAME_EXPORT R_NewMap( void )
 {
 	model_t *world = WORLDMODEL;
 
-	r_viewcluster = r_oldviewcluster = -1;
+	r_viewcluster = -1;
 
 	tr.draw_list->num_solid_entities = 0;
 	tr.draw_list->num_trans_entities = 0;
@@ -1376,7 +1320,7 @@ qboolean GAME_EXPORT R_Init( void )
 
 	gEngfuncs.Cvar_RegisterVariable( &sw_clearcolor );
 	gEngfuncs.Cvar_RegisterVariable( &sw_drawflat );
-	gEngfuncs.Cvar_RegisterVariable( &sw_threads );
+	gEngfuncs.Cvar_RegisterVariable( &sw_draworder );
 	gEngfuncs.Cvar_RegisterVariable( &sw_maxedges );
 	gEngfuncs.Cvar_RegisterVariable( &sw_maxsurfs );
 	gEngfuncs.Cvar_RegisterVariable( &sw_mipscale );
@@ -1386,7 +1330,6 @@ qboolean GAME_EXPORT R_Init( void )
 	gEngfuncs.Cvar_RegisterVariable( &sw_notransbrushes );
 	gEngfuncs.Cvar_RegisterVariable( &sw_noalphabrushes );
 	gEngfuncs.Cvar_RegisterVariable( &r_traceglow );
-	gEngfuncs.Cvar_RegisterVariable( &sw_texbudget );
 #ifndef DISABLE_TEXFILTER
 	gEngfuncs.Cvar_RegisterVariable( &sw_texfilt );
 #endif
@@ -1444,8 +1387,6 @@ qboolean GAME_EXPORT R_Init( void )
 
 void GAME_EXPORT R_Shutdown( void )
 {
-	R_ShutdownSpans();
-	R_ShutdownScan();
 	R_ShutdownImages();
 	gEngfuncs.R_Free_Video();
 }

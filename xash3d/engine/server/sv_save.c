@@ -15,12 +15,6 @@ GNU General Public License for more details.
 
 #include "common.h"
 #include "server.h"
-#if XASH_RPI
-#include "platform/rpi/rpi.h"
-#else // !XASH_RPI
-#define RPi_Enter( x )
-#define RPi_Leave()
-#endif // !XASH_RPI
 #include "library.h"
 #include "const.h"
 #include "render_api.h"	// decallist_t
@@ -653,18 +647,14 @@ static void DirectoryCopy( const char *pPath, file_t *pFile )
 	{
 		char	szName[MAX_OSPATH];
 		file_t	*pCopy = FS_Open( t->filenames[i], "rb", true );
-		int	fileSize = pCopy ? FS_FileLength( pCopy ) : 0; // listed, but can't be opened: an empty one keeps the count right
+		int	fileSize = FS_FileLength( pCopy );
 
 		memset( szName, 0, sizeof( szName )); // clearing the string to prevent garbage in output file
 		Q_strncpy( szName, COM_FileWithoutPath( t->filenames[i] ), sizeof( szName ));
 		FS_Write( pFile, szName, MAX_OSPATH );
 		FS_Write( pFile, &fileSize, sizeof( int ));
-		if( pCopy )
-		{
-			FS_FileCopy( pFile, pCopy, fileSize );
-			FS_Close( pCopy );
-		}
-		else Con_Printf( S_ERROR "%s: can't open %s\n", __func__, t->filenames[i] );
+		FS_FileCopy( pFile, pCopy, fileSize );
+		FS_Close( pCopy );
 	}
 	Mem_Free( t );
 }
@@ -1840,7 +1830,7 @@ static qboolean SaveGameSlot( const char *pSaveName, const char *pSaveComment )
 	}
 
 	// pending the preview image for savegame
-	Cbuf_AddTextf( "wait\nsaveshot \"%s\"\n", pSaveName ); // (not in the same frame: each takes a while)
+	Cbuf_AddTextf( "saveshot \"%s\"\n", pSaveName );
 	Con_Printf( "Saving game to %s...\n", name );
 
 	int version = SAVEGAME_VERSION;
@@ -2286,7 +2276,7 @@ qboolean SV_LoadGame( const char *pPath )
 SV_SaveGame
 ==================
 */
-static qboolean SV_DoSaveGame( const char *pName )
+qboolean SV_SaveGame( const char *pName )
 {
 	char   comment[80];
 	string savename;
@@ -2326,14 +2316,6 @@ static qboolean SV_DoSaveGame( const char *pName )
 
 	SaveBuildComment( comment, sizeof( comment ));
 	return SaveGameSlot( savename, comment );
-}
-
-qboolean SV_SaveGame( const char *pName )
-{
-	RPi_Enter( RP_SAVING );
-	const qboolean saved = SV_DoSaveGame( pName );
-	RPi_Leave();
-	return saved;
 }
 
 static int SV_CompareFileTime( int ft1, int ft2 )

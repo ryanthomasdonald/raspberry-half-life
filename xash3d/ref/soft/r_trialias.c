@@ -176,7 +176,11 @@ void R_RenderTriangle( finalvert_t *fv1, finalvert_t *fv2, finalvert_t *fv3 )
 
 	if( !( fv1->flags | fv2->flags | fv3->flags ))
 	{ // totally unclipped
-		R_QueueTriangle( fv1, fv2, fv3 );
+		aliastriangleparms.a = fv1;
+		aliastriangleparms.b = fv2;
+		aliastriangleparms.c = fv3;
+
+		R_DrawTriangle();
 	}
 	else
 	{ // partially clipped

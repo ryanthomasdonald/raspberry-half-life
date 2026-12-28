@@ -22,9 +22,6 @@ GNU General Public License for more details.
 #include <signal.h>
 #include "platform/platform.h"
 #include "menu_int.h"
-#if XASH_LINUX
-#include <sys/syscall.h>
-#endif
 
 #if !XASH_ANDROID && !XASH_NSWITCH && !XASH_PSVITA && !XASH_PS4
 void Platform_ShellExecute( const char *path, const char *parms )
@@ -107,15 +104,6 @@ void Posix_IgnoreSigpipe( void )
 static void Posix_SigtermCallback( int signal )
 {
 	string reason;
-
-#if XASH_LINUX
-	// any thread may get it, but only the main one can quit
-	if( syscall( SYS_gettid ) != getpid( ))
-	{
-		syscall( SYS_tgkill, getpid(), getpid(), signal );
-		return;
-	}
-#endif
 	Q_snprintf( reason, sizeof( reason ), "caught signal %d", signal );
 	Sys_Quit( reason );
 }

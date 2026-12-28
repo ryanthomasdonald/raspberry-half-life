@@ -17,7 +17,6 @@
 /.buildroot/
 /output-*/
 /build-pc/
-/build-arm/
 /dist/
 /xash3d/build/
 *.img

@@ -57,32 +57,32 @@ void GAME_EXPORT GL_Bind( int tmu, unsigned int texnum )
 	if( vid.rendermode == kRenderNormal )
 	{
 		r_affinetridesc.pskin = image->pixels[0];
-		r_tristyle = TRI_FILL;
+		d_pdrawspans = R_PolysetFillSpans8;
 	}
 	else if( vid.rendermode == kRenderTransAdd && image->alpha_pixels )
 	{
 		r_affinetridesc.pskin = image->alpha_pixels;
-		r_tristyle = TRI_TEXTURE_ADDITIVE;
+		d_pdrawspans = R_PolysetDrawSpansTextureAdditive;
 	}
 	else if( vid.rendermode == kRenderTransAdd )
 	{
 		r_affinetridesc.pskin = image->pixels[0];
-		r_tristyle = TRI_ADDITIVE;
+		d_pdrawspans = R_PolysetDrawSpansAdditive;
 	}
 	else if( vid.rendermode == kRenderGlow )
 	{
 		r_affinetridesc.pskin = image->pixels[0];
-		r_tristyle = TRI_GLOW;
+		d_pdrawspans = R_PolysetDrawSpansGlow;
 	}
 	else if( image->alpha_pixels )
 	{
 		r_affinetridesc.pskin = image->alpha_pixels;
-		r_tristyle = TRI_TEXTURE_BLENDED;
+		d_pdrawspans = R_PolysetDrawSpansTextureBlended;
 	}
 	else
 	{
 		r_affinetridesc.pskin = image->pixels[0];
-		r_tristyle = TRI_BLENDED;
+		d_pdrawspans = R_PolysetDrawSpansBlended;
 	}
 
 	r_affinetridesc.skinwidth = image->width;
@@ -96,7 +96,7 @@ GL_CalcTextureSize
 */
 static size_t GL_CalcTextureSize( int width, int height, int depth )
 {
-	return width * height * sizeof( pixel_t );
+	return width * height * 2;
 }
 
 /*
@@ -229,6 +229,8 @@ static qboolean GL_UploadTexture( image_t *tex, rgbdata_t *pic )
 	byte     *data;
 	qboolean normalMap = false;
 
+	R_InitColors();
+
 	tex->fogParams[0] = pic->fogParams[0];
 	tex->fogParams[1] = pic->fogParams[1];
 	tex->fogParams[2] = pic->fogParams[2];
@@ -266,16 +268,19 @@ static qboolean GL_UploadTexture( image_t *tex, rgbdata_t *pic )
 
 		for( uint i = 0; i < height * width; i++ )
 		{
-			const uint alpha = data[i * 4 + 3];
-			const pixel_t p = PIXEL_RGB( data[i * 4 + 0], data[i * 4 + 1], data[i * 4 + 2] );
+			pixel_t p = PIXEL_RGB( data[i * 4 + 0], data[i * 4 + 1], data[i * 4 + 2] );
+
+			if( p == TRANSPARENT_COLOR ) // that one means "nothing here"
+				p ^= 1;
 
 			tex->pixels[j][i] = p;
 			if( j == 0 && tex->alpha_pixels )
 			{
-				tex->alpha_pixels[i] = ( p & ~PIXEL_OPAQUE ) | alpha << 24;
-				if( !sw_noalphabrushes.value && alpha < 128 && FBitSet( pic->flags, IMAGE_ONEBIT_ALPHA ))
-					tex->pixels[j][i] = TRANSPARENT_COLOR;
+				tex->alpha_pixels[i] = PIXEL_PACK_ALPHA( p, ( data[i * 4 + 3] * 7 + 127 ) / 255 );
+				if( !sw_noalphabrushes.value && data[i * 4 + 3] < 128 && FBitSet( pic->flags, IMAGE_ONEBIT_ALPHA ))
+					tex->pixels[j][i] = TRANSPARENT_COLOR;         // 0000 0011 0100 1001;
 			}
+
 		}
 
 		if( mipCount > 1 )
@@ -431,8 +436,6 @@ static void GL_DeleteTexture( image_t *tex )
 	if( !tex->pixels[0] )
 		return;
 
-	R_FlushSpans(); // something queued may be drawn with it
-
 	// debug
 	if( !tex->name[0] )
 	{
@@ -466,7 +469,6 @@ static void GL_DeleteTexture( image_t *tex )
 			Mem_Free( tex->pixels[i] );
 	if( tex->alpha_pixels )
 		Mem_Free( tex->alpha_pixels );
-	R_FreeSmallPicture( tex );
 
 	memset( tex, 0, sizeof( *tex ));
 }

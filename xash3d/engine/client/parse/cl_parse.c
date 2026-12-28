@@ -1032,10 +1032,8 @@ void CL_ParseClientData( sizebuf_t *msg, connprotocol_t proto )
 	// did we drop some frames?
 	if( i > cl.last_incoming_sequence + 1 )
 	{
-		// mark as dropped. (There are only so many slots: once around is enough. The
-		// first sequence number of a connection is random, and counting up to it from
-		// zero took up to a second on a Raspberry Pi, at every level change)
-		for( j = Q_max( cl.last_incoming_sequence + 1, i - CL_UPDATE_BACKUP ); j < i; j++ )
+		// mark as dropped
+		for( j = cl.last_incoming_sequence + 1; j < i; j++ )
 		{
 			if( cl.frames[j & CL_UPDATE_MASK].receivedtime >= 0.0 )
 			{

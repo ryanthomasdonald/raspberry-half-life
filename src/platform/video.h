@@ -21,8 +21,10 @@ typedef struct {
                             * while the caller draws the next (one more
                             * frame of latency; see present_queue.h).
                             * Default 0; RHL_BUFFERED=1 turns it on. */
-    int true_colour;       /* 1 = rv_present takes XRGB8888 frames,
-                            * 0 = 8-bit ones (rv_set_palette) */
+    const uint32_t *lut16; /* 16-bit frames (rv_present16): the XRGB8888
+                            * colour of each pixel value, 65536 entries,
+                            * which must stay valid. NULL: 8-bit frames
+                            * (rv_present). */
 } rv_config;
 
 typedef struct {
@@ -38,28 +40,20 @@ typedef struct {
     int modes;                 /* modes the display offers */
     int vsync;
     char monitor[16];          /* its name, from its EDID ("" unknown) */
-    int hardware;              /* the display chip does the scaling */
-    int no_copy;               /* and frames are drawn where it reads them (rv_frame) */
 } rv_info;
 
 /* Fills in defaults, then applies the environment overrides
  * RHL_ROTATE=0|90|180|270, RHL_FIT=aspect|square, RHL_VSYNC=0|1,
- * RHL_HW_SCALE=0|1|2 (the display chip enlarges the picture: never, always, or
- * only by a whole number),
- * RHL_NO_COPY=0|1 (rv_frame),
  * RHL_DRM_DEVICE=/dev/dri/cardN. */
 void rv_default_config(rv_config *cfg, int src_w, int src_h);
 
 int  rv_init(const rv_config *cfg);
 void rv_get_info(rv_info *info);
 void rv_set_palette(const uint8_t rgb[768]); /* 256 x (r,g,b) */
-void rv_present(const void *src);            /* src_w * src_h pixels */
-/* Memory the display can show as it is, for the next frame to be drawn in: rv_present
- * then has nothing to copy. Another one after each rv_present (what was drawn last
- * is in the one before), until rv_resize or rv_shutdown. True colour, no padding
- * between the lines. NULL if there is none: use your own. */
-uint32_t *rv_frame(void);
-/* A true-colour frame whatever the configuration (the loader). */
+void rv_present(const uint8_t *src);         /* src_w * src_h indexed pixels */
+/* With cfg.lut16: src_w * src_h 16-bit pixels, in any encoding. */
+void rv_present16(const uint16_t *src);
+/* True-colour frame: src_w * src_h XRGB8888 pixels (the loader). */
 void rv_present32(const uint32_t *src);
 /* Block until the last presented frame is on screen (with vsync: the next
  * vertical blank). Call this *before* drawing a frame, so the frame is
@@ -79,8 +73,6 @@ void rv_set_vsync(int on);
  * right corner of the image on every following present, or nothing with
  * NULL (see rs_set_overlay). Used by the stats panel. */
 void rv_set_overlay(const uint32_t *ov, int w, int h);
-/* `ov` was drawn on since the last time (hardware scaling keeps a copy). */
-void rv_overlay_changed(void);
 
 /* Time spent so far (seconds, cumulative) scaling frames, and waiting for
  * the screen: in rv_wait_ready, and inside rv_present. */

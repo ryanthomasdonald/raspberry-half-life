@@ -61,11 +61,8 @@ CFLAGS = {
 	'common': {
 		# disable thread-safe local static initialization for C++11 code, as it cause crashes on Windows XP
 		'msvc':    ['/D_USING_V110_SDK71_', '/FS', '/Zc:threadSafeInit-', '/MT', '/MP', '/Zc:__cplusplus'],
-		# -ffp-contract=off: ARM can multiply and add with one rounding, and the compiler does where it likes. The
-		# same sum written twice then has two results: the renderer found a corner on both sides of a wall, and
-		# drew the surface right across the screen. It also makes a Pi compute exactly what a PC does (tests!)
-		'clang':   ['-g', '-gdwarf-2', '-fvisibility=hidden', '-fno-threadsafe-statics', '-fasynchronous-unwind-tables', '-ffp-contract=off'],
-		'gcc':     ['-g', '-fvisibility=hidden', '-fasynchronous-unwind-tables', '-ffp-contract=off'],
+		'clang':   ['-g', '-gdwarf-2', '-fvisibility=hidden', '-fno-threadsafe-statics', '-fasynchronous-unwind-tables'],
+		'gcc':     ['-g', '-fvisibility=hidden', '-fasynchronous-unwind-tables'],
 		'owcc':	   ['-fno-short-enum', '-ffloat-store', '-g3']
 	},
 	'fast': {

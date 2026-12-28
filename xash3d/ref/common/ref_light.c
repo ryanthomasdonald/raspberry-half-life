@@ -492,54 +492,6 @@ void R_GatherPlayerLight( cl_entity_t *view )
 
 /*
 ===============
-R_KnownLight
-
-What falls on a thing takes a look at the sky and five down to the floor through all of
-the map: on a Pi 4, 2 ms a frame when a room full of debris flies about. The light of the
-map doesn't change that fast: it is looked up again every 50 ms, or when the thing is
-somewhere else altogether. Dynamic lights are added every frame
-===============
-*/
-#define KNOWN_LIGHTS 512
-#define KNOWN_TIME   0.05 // seconds: 3 frames
-
-typedef struct
-{
-	const cl_entity_t *ent;
-	const model_t *model;
-	int      effects;
-	vec3_t   origin, dir, spot, vec;
-	colorVec light;
-	double   time;
-} knownlight_t;
-
-static knownlight_t *R_KnownLight( const cl_entity_t *ent, double time, qboolean *known )
-{
-	static knownlight_t lights[KNOWN_LIGHTS];
-	const uint hash = (uint)((uintptr_t)ent / 64 * 2654435761u ) >> 16;
-	knownlight_t *l = &lights[hash % KNOWN_LIGHTS];
-	vec3_t moved;
-
-	VectorSubtract( ent->origin, l->origin, moved );
-	*known = l->ent == ent && l->model == ent->model && l->effects == ( ent->curstate.effects & EF_INVLIGHT )
-		&& time >= l->time && time - l->time < KNOWN_TIME && DotProduct( moved, moved ) < 64.0f * 64.0f; // (debris flies 40 in that time)
-	if( *known )
-		return l;
-
-	const qboolean same = l->ent == ent;
-
-	l->ent = ent;
-	l->model = ent->model;
-	l->effects = ent->curstate.effects & EF_INVLIGHT;
-	VectorCopy( ent->origin, l->origin );
-	l->time = time;
-	if( !same ) // (what came at once doesn't have to be looked up again at once)
-		l->time -= KNOWN_TIME * ( hash % 3 ) / 3.0;
-	return l;
-}
-
-/*
-===============
 R_EntityDynamicLight
 
 ===============
@@ -576,18 +528,7 @@ void R_EntityDynamicLight( cl_entity_t *ent, alight_t *plight, qboolean draw_wor
 	colorVec light;
 	light.r = light.g = light.b = light.a = 0;
 
-	qboolean known;
-	knownlight_t *was = R_KnownLight( ent, time, &known );
-
-	if( known )
-	{
-		light = was->light;
-		VectorCopy( was->dir, lightDir );
-		VectorCopy( was->spot, lightspot );
-		VectorCopy( was->vec, lightvec );
-	}
-
-	if( !known && ( mv->skycolor[0] + mv->skycolor[1] + mv->skycolor[2] ) != 0 )
+	if(( mv->skycolor[0] + mv->skycolor[1] + mv->skycolor[2] ) != 0 )
 	{
 		vec3_t skyvec;
 
@@ -616,7 +557,7 @@ void R_EntityDynamicLight( cl_entity_t *ent, alight_t *plight, qboolean draw_wor
 		}
 	}
 
-	if( !known && ( light.r + light.g + light.b ) == 0 )
+	if(( light.r + light.g + light.b ) == 0 )
 	{
 		VectorScale( lightDir, 2048.0f, vecEnd );
 		VectorAdd( vecEnd, vecSrc, vecEnd );
@@ -662,14 +603,6 @@ void R_EntityDynamicLight( cl_entity_t *ent, alight_t *plight, qboolean draw_wor
 		{
 			VectorCopy( lightvec, lightDir );
 		}
-	}
-
-	if( !known )
-	{
-		was->light = light;
-		VectorCopy( lightDir, was->dir );
-		VectorCopy( lightspot, was->spot );
-		VectorCopy( lightvec, was->vec );
 	}
 
 	if( ent->curstate.renderfx == kRenderFxLightMultiplier && ent->curstate.iuser4 != 10 )

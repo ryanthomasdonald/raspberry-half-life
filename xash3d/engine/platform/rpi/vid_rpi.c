@@ -18,16 +18,18 @@ GNU General Public License for more details.
 #include "client.h"
 #include "vid_common.h"
 #include "rpi.h"
+#include "sw_encoding.h"
 #include "hw/video.h"
-#include "hw/input.h"
 #include "hw/stats.h"
 
 /*
 The display always stays in its own native mode; a video mode here is only the
 size of the game's frame, which the scaler fits to the screen.
 
-The renderer draws straight into our frame (XRGB8888, as the screen's own: see
-R_AllocScreen in ref/soft), and the scaler enlarges it onto the screen, on all cores.
+The renderer keeps its pixels in a 16-bit encoding of its own (sw_encoding.h) and
+hands them over as they are (SW_CreateBuffer returns no colour masks: see
+R_BlitScreen in ref/soft). The scaler turns them into screen colours, on all
+cores, while it scales.
 */
 
 static vidmode_t vidmodes[] =
@@ -55,14 +57,19 @@ static struct
 	qboolean up;
 	rv_info  info;
 	int      width, height;
-	uint32_t *own;
+	uint16_t *frame;
+	uint32_t *colours; // renderer pixel -> XRGB8888
 	int      vsync;
 	int      shown; // frames so far
-	int      failed; // writes to the card, as the panel says
-	int      mouse_hz; // so too
 	vidmode_t *modes[ARRAYSIZE( vidmodes )]; // those that fit on this screen
 	int      num_modes;
 } vid_rpi;
+
+static void VID_BuildColours( void )
+{
+	for( int i = 0; i < 65536; i++ )
+		vid_rpi.colours[i] = SW_PixelToXRGB( i );
+}
 
 // the display's lines at the foot of the verbose stats panel
 static void VID_StatsLines( void )
@@ -73,29 +80,17 @@ static void VID_StatsLines( void )
 	const uint white = 0xffffff, grey = 0xaaaaaa, yellow = 0xffd23c;
 	int n = 0;
 
-	const char *engine = getenv( "RHL_ENGINE" ); // which build this is: the launcher knows
-
 	rv_get_timing( &t );
 	rv_get_info( i );
 #define LINE( lab, col, ... ) \
 	do { l[n].label = lab; l[n].colour = col; Q_snprintf( l[n].value, sizeof( l[n].value ), __VA_ARGS__ ); n++; } while( 0 )
-	if( engine && *engine )
-	{
-		LINE( "ENGINE", white, "%s", engine );
-		for( char *c = l[n - 1].value; *c; c++ )
-			*c = Q_toupper( *c );
-	}
-	if( vid_rpi.mouse_hz )
-		LINE( "MOUSE", white, "%d HZ", vid_rpi.mouse_hz );
-	if( vid_rpi.failed )
-		LINE( "CARD", 0xff5040, "%d WRITES FAILED", vid_rpi.failed );
 	LINE( "MONITOR", i->monitor[0] ? white : grey, "%s", i->monitor[0] ? i->monitor : "UNKNOWN" );
 	LINE( "OUTPUT", white, "%s", i->connector );
 	LINE( "MODE", i->preferred ? white : yellow, "%dX%d %d.%02dHZ", i->phys_w, i->phys_h, i->refresh_mhz / 1000, i->refresh_mhz % 1000 / 10 );
 	LINE( "GAME", white, "%dX%d", vid_rpi.width, vid_rpi.height );
 	LINE( "FIT", white, "%s", i->img_w == vid_rpi.width && i->img_h == vid_rpi.height ? "1:1 NATIVE" : i->filtered ? "BLENDED" : "INTEGER" );
 	LINE( "IMAGE", white, "%dX%d AT %d,%d", i->img_w, i->img_h, i->off_x, i->off_y );
-	LINE( "PRESENT", white, "%s, %s", i->no_copy ? "HARDWARE, NO COPY" : i->hardware ? "HARDWARE" : t.buffered ? "BUFFERED" : "DIRECT", i->vsync ? "VSYNC" : "NO VSYNC" );
+	LINE( "PRESENT", white, "%s, %s", t.buffered ? "BUFFERED" : "DIRECT", i->vsync ? "VSYNC" : "NO VSYNC" );
 #undef LINE
 	rst_set_video( l, n );
 }
@@ -117,8 +112,13 @@ qboolean R_Init_Video( ref_graphic_apis_t type )
 
 	if( !vid_rpi.up )
 	{
+		vid_rpi.colours = malloc( 65536 * sizeof( *vid_rpi.colours ));
+		if( !vid_rpi.colours )
+			return false;
+		VID_BuildColours();
+
 		rv_default_config( &cfg, DEFAULT_WIDTH, DEFAULT_HEIGHT );
-		cfg.true_colour = true;
+		cfg.lut16 = vid_rpi.colours;
 		if( rv_init( &cfg ) < 0 )
 		{
 			Con_Printf( S_ERROR "couldn't open a display\n" );
@@ -161,28 +161,13 @@ void R_Free_Video( void )
 		vid_rpi.up = false;
 	}
 
-	free( vid_rpi.own );
-	vid_rpi.own = NULL;
+	free( vid_rpi.frame );
+	free( vid_rpi.colours );
+	vid_rpi.frame = NULL;
+	vid_rpi.colours = NULL;
 
 	if( ref.dllFuncs.GL_ClearExtensions )
 		ref.dllFuncs.GL_ClearExtensions();
-}
-
-// Nothing chosen yet: half the screen each way (960x600 on 1920x1200) fills it, and the
-// display chip can enlarge it. A Pi 4 has time for that at 60 frames a second
-static void VID_FirstMode( int *w, int *h )
-{
-	*w = DEFAULT_WIDTH;
-	*h = DEFAULT_HEIGHT;
-
-	for( int i = 0; i < vid_rpi.num_modes; i++ )
-	{
-		if( vid_rpi.modes[i]->width * 2 == vid_rpi.info.log_w && vid_rpi.modes[i]->height * 2 == vid_rpi.info.log_h )
-		{
-			*w = vid_rpi.modes[i]->width;
-			*h = vid_rpi.modes[i]->height;
-		}
-	}
 }
 
 qboolean VID_SetMode( void )
@@ -190,7 +175,10 @@ qboolean VID_SetMode( void )
 	int w = window_width.value, h = window_height.value;
 
 	if( !VID_Fits( w, h ))
-		VID_FirstMode( &w, &h );
+	{
+		w = DEFAULT_WIDTH;
+		h = DEFAULT_HEIGHT;
+	}
 
 	return R_ChangeDisplaySettings( w, h, WINDOW_MODE_FULLSCREEN ) == rserr_ok;
 }
@@ -253,20 +241,17 @@ qboolean SW_CreateBuffer( int width, int height, uint *stride, uint *bpp, uint *
 	if(( width != vid_rpi.width || height != vid_rpi.height ) && rv_resize( width, height, -1 ) < 0 )
 		return false;
 
-	free( vid_rpi.own );
-	vid_rpi.own = NULL;
-	if( !rv_frame( ) && !( vid_rpi.own = calloc( width * height, sizeof( *vid_rpi.own ))))
+	free( vid_rpi.frame );
+	vid_rpi.frame = calloc( width * height, sizeof( *vid_rpi.frame ));
+	if( !vid_rpi.frame )
 		return false;
 
 	vid_rpi.width = width;
 	vid_rpi.height = height;
-	rv_get_info( &vid_rpi.info );
 
 	*stride = width;
-	*bpp = 4;
-	*r = 0xff0000;
-	*g = 0x00ff00;
-	*b = 0x0000ff;
+	*bpp = 2;
+	*r = *g = *b = 0; // the renderer's own encoding, please
 
 	VID_StatsLines();
 	rst_loading(); // changing the mode isn't a stutter
@@ -275,11 +260,9 @@ qboolean SW_CreateBuffer( int width, int height, uint *stride, uint *bpp, uint *
 	return true;
 }
 
-// where to draw the next frame: the display's own memory, a different part of it each
-// time (rv_frame), or else a buffer of ours
 void *SW_LockBuffer( void )
 {
-	return vid_rpi.own ? vid_rpi.own : rv_frame();
+	return vid_rpi.frame;
 }
 
 void SW_UnlockBuffer( void )
@@ -292,22 +275,13 @@ void SW_UnlockBuffer( void )
 		int w = 0, h = 0;
 		const uint32_t *panel = rst_panel( &w, &h );
 
-		static unsigned serial;
-
 		rv_set_overlay( panel, w, h );
-		if( serial != rst_panel_serial( ))
-		{
-			serial = rst_panel_serial();
-			rv_overlay_changed();
-		}
 	}
 
 	if( cls.state != ca_active && cls.state != ca_disconnected )
 		rst_loading();
 
-	RPi_Enter( RP_SCALING );
-	rv_present( SW_LockBuffer( ));
-	RPi_Leave();
+	rv_present16( vid_rpi.frame );
 	rst_frame();
 	vid_rpi.shown++;
 }
@@ -357,24 +331,10 @@ vertical blank and is shown at the next one
 */
 void RPi_BeginFrame( void )
 {
-	RPi_SlowFrameEnd();
 	RPi_TestCommands();
-
-	// (the mouse's rate is measured, and never quite the same)
-	const int hz = ri_mouse_hz();
-	const qboolean other = abs( hz - vid_rpi.mouse_hz ) * 5 > vid_rpi.mouse_hz && host.framecount % 32 == 0;
-
-	if( vid_rpi.up && ( vid_rpi.failed != FS_FailedWrites( ) || other ))
-	{
-		vid_rpi.failed = FS_FailedWrites();
-		if( other )
-			vid_rpi.mouse_hz = hz;
-		VID_StatsLines();
-	}
 
 	if( vid_rpi.up )
 		rv_wait_ready();
-	RPi_SlowFrameStart();
 }
 
 // the simple stats, in the game's own font (called after everything else is drawn)

@@ -121,8 +121,6 @@ static const dllfunc_t cdll_new_exports[] = 	// allowed only in SDK 2.3 and high
 };
 
 static void pfnSPR_DrawHoles( int frame, int x, int y, const wrect_t *prc );
-static const model_t *CL_GetSpritePointer( HSPRITE hSprite );
-HSPRITE EXPORT pfnSPR_Load( const char *szPicName );
 
 /*
 ====================
@@ -334,153 +332,15 @@ void SPR_AdjustSize( float *x, float *y, float *w, float *h )
 	float xscale = refState.width / (float)clgame.scrInfo.iWidth;
 	float yscale = refState.height / (float)clgame.scrInfo.iHeight;
 
-	// (both edges to a whole pixel, so that what touches still does)
-	const float right = floor(( *x + *w ) * xscale + 0.5f ), bottom = floor(( *y + *h ) * yscale + 0.5f );
-
-	*x = floor( *x * xscale + 0.5f );
-	*y = floor( *y * yscale + 0.5f );
-	*w = right - *x;
-	*h = bottom - *y;
-}
-
-/*
-====================
-SPR_FindSharp
-
-The 25th anniversary edition has the HUD's pictures at twice the size as well, for large
-screens. The game asks for the old ones and is none the wiser: a HUD that is scaled up is
-drawn with these, scaled down
-====================
-*/
-#define MAX_SHARP 512
-
-typedef struct
-{
-	uint    hash;       // of the old sprite's name
-	char    name[64], sharp[64];
-	wrect_t rc, sharp_rc;
-	HSPRITE sprite;     // 0: not loaded yet, -1: can't be
-} sharp_t;
-
-static sharp_t spr_sharp[MAX_SHARP];
-static int     num_sharp;
-
-static void SPR_AddSharp( const client_sprite_t *list, int count )
-{
-	for( int i = 0; i < count && num_sharp < MAX_SHARP; i++ )
-	{
-		const client_sprite_t *old = &list[i];
-
-		if( old->iRes != 640 )
-			continue;
-
-		for( int j = 0; j < count; j++ )
-		{
-			const client_sprite_t *big = &list[j];
-
-			if( big->iRes != 1280 || Q_stricmp( big->szName, old->szName ) || big->rc.right - big->rc.left != 2 * ( old->rc.right - old->rc.left )
-				|| big->rc.bottom - big->rc.top != 2 * ( old->rc.bottom - old->rc.top ))
-				continue;
-
-			sharp_t *s = &spr_sharp[num_sharp++];
-
-			memset( s, 0, sizeof( *s ));
-			Q_snprintf( s->name, sizeof( s->name ), "sprites/%s.spr", old->szSprite );
-			Q_snprintf( s->sharp, sizeof( s->sharp ), "sprites/%s.spr", big->szSprite );
-			s->hash = COM_HashKey( s->name, 0x10000 );
-			s->rc = old->rc;
-			s->sharp_rc = big->rc;
-			break;
-		}
-	}
-}
-
-static HSPRITE pfnSPR_Sharp( const char *name )
-{
-	const HSPRITE spr = FS_FileExists( name, false ) ? pfnSPR_Load( name ) : 0;
-
-	return spr ? spr : -1;
-}
-
-// rc: the part of the old sprite. Turned into that of the sharp one
-static const model_t *SPR_FindSharp( const model_t *sprite, wrect_t *rc, int width, int height )
-{
-	if( !sprite || refState.height <= clgame.scrInfo.iHeight )
-		return NULL;
-
-	const uint hash = COM_HashKey( sprite->name, 0x10000 );
-
-	for( int i = 0; i < num_sharp; i++ )
-	{
-		sharp_t *s = &spr_sharp[i];
-
-		// (a part of it will do: the suit's battery fills up)
-		if( s->hash != hash || rc->left < s->rc.left || rc->top < s->rc.top || rc->right > s->rc.right || rc->bottom > s->rc.bottom
-			|| Q_stricmp( s->name, sprite->name ))
-			continue;
-
-		if( !s->sprite )
-			s->sprite = pfnSPR_Sharp( s->sharp );
-
-		const model_t *mod = CL_GetSpritePointer( s->sprite );
-
-		if( !mod )
-			return NULL;
-
-		rc->left = ( rc->left - s->rc.left ) * 2 + s->sharp_rc.left;
-		rc->top = ( rc->top - s->rc.top ) * 2 + s->sharp_rc.top;
-		rc->right = ( rc->right - s->rc.left ) * 2 + s->sharp_rc.left;
-		rc->bottom = ( rc->bottom - s->rc.top ) * 2 + s->sharp_rc.top;
-		return mod;
-	}
-
-	// those that aren't in a list, and drawn whole: pain, the train's controls
-	if( !Q_strnicmp( sprite->name, "sprites/640_", 12 ) && rc->left == 0 && rc->top == 0 && rc->right == width && rc->bottom == height )
-	{
-		static struct { char name[64]; HSPRITE sprite; } whole[8];
-		int i;
-
-		for( i = 0; i < ARRAYSIZE( whole ) && whole[i].name[0] && Q_stricmp( whole[i].name, sprite->name ); i++ );
-		if( i == ARRAYSIZE( whole ))
-			return NULL;
-		if( !whole[i].name[0] )
-		{
-			char name[64];
-
-			Q_strncpy( whole[i].name, sprite->name, sizeof( whole[i].name ));
-			Q_snprintf( name, sizeof( name ), "sprites/1280_%s", sprite->name + 12 );
-			whole[i].sprite = pfnSPR_Sharp( name );
-		}
-
-		const model_t *mod = CL_GetSpritePointer( whole[i].sprite );
-		int w, h;
-
-		if( !mod )
-			return NULL;
-		R_GetSpriteParms( &w, &h, NULL, 0, mod );
-		if( w != width * 2 || h != height * 2 )
-			return NULL;
-		rc->right = w;
-		rc->bottom = h;
-		return mod;
-	}
-
-	return NULL;
+	*x *= xscale;
+	*y *= yscale;
+	*w *= xscale;
+	*h *= yscale;
 }
 
 static void SPR_AdjustTexCoords( int texnum, float width, float height, float *s1, float *t1, float *s2, float *t2 )
 {
-#ifdef XASH_RPI
-	const qboolean filtering = false; // (our renderer knows where a picture ends)
-
-	*s1 /= width;
-	*t1 /= height;
-	*s2 /= width;
-	*t2 /= height;
-	return;
-#else
 	const qboolean filtering = REF_GET_PARM( PARM_TEX_FILTERING, texnum );
-#endif
 	const int xremainder = refState.width % clgame.scrInfo.iWidth;
 	const int yremainder = refState.height % clgame.scrInfo.iHeight;
 
@@ -527,10 +387,6 @@ static void SPR_DrawGeneric( int frame, float x, float y, float width, float hei
 	}
 
 	int texnum = R_GetSpriteTexture( clgame.ds.pSprite, frame );
-	wrect_t all = { 0, width, 0, height };
-
-	if( !prc && refState.height > clgame.scrInfo.iHeight )
-		prc = &all; // (it may have a sharp one)
 
 	if( prc )
 	{
@@ -542,23 +398,13 @@ static void SPR_DrawGeneric( int frame, float x, float y, float width, float hei
 		if( rc.right <= 0 || rc.right > width ) rc.right = width;
 		if( rc.bottom <= 0 || rc.bottom > height ) rc.bottom = height;
 
-		wrect_t src = rc;
-		const model_t *sharp = SPR_FindSharp( clgame.ds.pSprite, &src, width, height );
-		int srcwidth = width, srcheight = height;
-
-		if( sharp )
-		{
-			R_GetSpriteParms( &srcwidth, &srcheight, NULL, frame, sharp );
-			texnum = R_GetSpriteTexture( sharp, frame );
-		}
-
-		s1 = src.left;
-		t1 = src.top;
-		s2 = src.right;
-		t2 = src.bottom;
+		s1 = rc.left;
+		t1 = rc.top;
+		s2 = rc.right;
+		t2 = rc.bottom;
 
 		// calc user-defined rectangle
-		SPR_AdjustTexCoords( texnum, srcwidth, srcheight, &s1, &t1, &s2, &t2 );
+		SPR_AdjustTexCoords( texnum, width, height, &s1, &t1, &s2, &t2 );
 		width = rc.right - rc.left;
 		height = rc.bottom - rc.top;
 	}
@@ -1766,9 +1612,6 @@ static client_sprite_t *SPR_GetList( char *psz, int *piCount )
 		Con_DPrintf( S_WARN "unexpected end of %s (%i should be %i)\n", psz, numSprites, index );
 	if( piCount ) *piCount = pEntry->count;
 	Mem_Free( afile );
-	if( slot == 0 ) // (another game)
-		num_sharp = 0;
-	SPR_AddSharp( pEntry->pList, pEntry->count );
 
 	return pEntry->pList;
 }
@@ -1817,16 +1660,6 @@ int GAME_EXPORT CL_GetScreenInfo( SCREENINFO *pscrinfo )
 	clgame.scrInfo.iSize = sizeof( clgame.scrInfo );
 	clgame.scrInfo.iFlags = SCRINFO_SCREENFLASH;
 
-#ifdef XASH_RPI
-	// 0: as large a part of the picture at any resolution. The HUD is made for 480 lines and
-	// more, and at 600 it is a good size
-	if( scale_factor == 0.0f && refState.height > 600 )
-	{
-		scale_factor = refState.height / 600.0f;
-		apply_scale_factor = true;
-	}
-	else
-#endif
 	if( hud_scale.value >= 320.0f && hud_scale.value >= hud_scale_minimal_width.value )
 	{
 		scale_factor = refState.width / hud_scale.value;
@@ -1841,8 +1674,8 @@ int GAME_EXPORT CL_GetScreenInfo( SCREENINFO *pscrinfo )
 
 	if( apply_scale_factor )
 	{
-		clgame.scrInfo.iWidth = (float)refState.width / scale_factor + 0.5f;
-		clgame.scrInfo.iHeight = (float)refState.height / scale_factor + 0.5f;
+		clgame.scrInfo.iWidth = (float)refState.width / scale_factor;
+		clgame.scrInfo.iHeight = (float)refState.height / scale_factor;
 		SetBits( clgame.scrInfo.iFlags, SCRINFO_STRETCHED );
 	}
 	else

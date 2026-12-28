@@ -22,30 +22,40 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "r_local.h"
 #include "mod_local.h"
 
-// this view's own copy: the main thread may be adding one (a shot, a spark) while the
-// others light surfaces
-dlight_t r_framedlights[MAX_DLIGHTS];
+drawsurf_t r_drawsurf;
 
-// Lighting a surface's texture is a job for any thread (R_BuildSurface): what it works
-// with is each thread's own
-static _Thread_local drawsurf_t r_drawsurf;
-static _Thread_local matrix4x4  r_drawsurfmatrix;   // of the brush model it is in
-static _Thread_local qboolean   r_drawsurfmoved;    // (not the world: that is an identity)
+static uint       lightleft, blocksize, sourcetstep;
+static uint       lightright, lightleftstep, lightrightstep, blockdivshift;
+static unsigned   blockdivmask;
+static void       *prowdestbase;
+static pixel_t    *pbasesource;
+static int        surfrowbytes;                        // used by ASM files
+static unsigned   *r_lightptr;
+static int        r_stepback;
+static int        r_lightwidth;
+static int        r_numhblocks, r_numvblocks;
+static pixel_t    *r_source, *r_sourcemax;
 
-// light at a corner of a block, 0..LIGHT_FULL for red, green and blue
-typedef int blocklight_t[3];
+void R_DrawSurfaceBlock8_mip0( void );
+void R_DrawSurfaceBlock8_mip1( void );
+void R_DrawSurfaceBlock8_mip2( void );
+void R_DrawSurfaceBlock8_mip3( void );
+void R_DrawSurfaceBlock8_Generic( void );
+void R_DrawSurfaceBlock8_World( void );
 
-static _Thread_local uint         blocksize, blockdivshift, sourcetstep;
-static _Thread_local pixel_t      *prowdestbase, *pbasesource;
-static _Thread_local int          surfrowbytes;
-static _Thread_local blocklight_t *r_lightptr;
-static _Thread_local int          r_stepback;
-static _Thread_local int          r_lightwidth;
-static _Thread_local int          r_numhblocks, r_numvblocks;
-static _Thread_local pixel_t      *r_source, *r_sourcemax;
-static _Thread_local float        worldlux_s, worldlux_t;
-static _Thread_local blocklight_t blocklights[10240]; // allow some very large lightmaps
+static float    worldlux_s, worldlux_t;
 
+static void     (*surfmiptable[4])( void ) = {
+	R_DrawSurfaceBlock8_mip0,
+	R_DrawSurfaceBlock8_mip1,
+	R_DrawSurfaceBlock8_mip2,
+	R_DrawSurfaceBlock8_mip3
+};
+
+// void R_BuildLightMap (void);
+static unsigned blocklights[10240]; // allow some very large lightmaps
+
+static float           surfscale;
 static qboolean        r_cache_thrash;         // set if surface cache is thrashing
 
 static int sc_size;
@@ -55,7 +65,10 @@ static surfcache_t *sc_base;
 
 static void R_BuildLightMap( void );
 
-// the interpolation rounds down, up to 16 a direction, and must not go below zero
+// light levels in a surface: the interpolation rounds down, up to 16 a direction,
+// and must not go below zero; the dithering adds up to 240, and must not go above
+// 31.99 levels
+#define LM_LIGHT_MAX ( 31 * 256 )
 #define LM_LIGHT_MIN 32
 /*
 ===============
@@ -94,11 +107,11 @@ static void R_AddDynamicLights( const msurface_t *surf )
 		if( !FBitSet( surf->dlightbits, BIT( lnum )))
 			continue; // not lit by this light
 
-		const dlight_t *dl = &r_framedlights[lnum];
+		dlight_t *dl = &gp_dlights[lnum];
 
 		// transform light origin to local bmodel space
-		if( r_drawsurfmoved )
-			Matrix4x4_VectorITransform( r_drawsurfmatrix, dl->origin, origin_l );
+		if( !tr.modelviewIdentity )
+			Matrix4x4_VectorITransform( RI.objectMatrix, dl->origin, origin_l );
 		else
 			VectorCopy( dl->origin, origin_l );
 
@@ -124,7 +137,7 @@ static void R_AddDynamicLights( const msurface_t *surf )
 		float sl = DotProduct( impact, info->lmvecs[0] ) + info->lmvecs[0][3] - info->lightmapmins[0];
 		float tl = DotProduct( impact, info->lmvecs[1] ) + info->lmvecs[1][3] - info->lightmapmins[1];
 
-		const int color[3] = { LightToTexGamma( dl->color.r * 4 ), LightToTexGamma( dl->color.g * 4 ), LightToTexGamma( dl->color.b * 4 ) };
+		int monolight = LightToTexGamma(( dl->color.r + dl->color.g + dl->color.b ) / 3 * 4 ) * 3;
 
 		for( int t = 0; t < tmax; t++ )
 		{
@@ -148,10 +161,7 @@ static void R_AddDynamicLights( const msurface_t *surf )
 
 				if( dist < minlight )
 				{
-					int *light = blocklights[s + t * smax];
-
-					for( int c = 0; c < 3; c++ )
-						light[c] += ((int)(( rad - dist ) * 256 ) * color[c] ) / 256;
+					blocklights[( s + ( t * smax ))] += ((int)(( rad - dist ) * 256 ) * monolight ) / 256;
 				}
 			}
 		}
@@ -167,18 +177,6 @@ Combine and scale multiple lightmaps into the floating
 format in r_blocklights
 =================
 */
-// a conveyor belt is always fully lit. It is drawn many times as long as its light map
-// (upstream had enough of these for three times: the rest was in the light of the
-// surface drawn before, whichever that was)
-static int R_ConveyorLights( const msurface_t *surf )
-{
-	const int sample_size = gEngfuncs.Mod_SampleSizeForFace( surf );
-	const int smax = ( surf->info->lightextents[0] / sample_size ) + 1;
-	const int tmax = ( surf->info->lightextents[1] / sample_size ) + 1;
-
-	return ( tmax + 1 ) * smax + surf->extents[0] / sample_size + 2;
-}
-
 static void R_BuildLightMap( void )
 {
 	const msurface_t   *surf = r_drawsurf.surf;
@@ -190,13 +188,14 @@ static void R_BuildLightMap( void )
 
 	if( FBitSet( surf->flags, SURF_CONVEYOR ))
 	{
-		size = R_ConveyorLights( surf );
+		smax = ( info->lightextents[0] * 3 / sample_size ) + 1;
+		size = smax * tmax;
 		for( int i = 0; i < size; i++ )
-			blocklights[i][0] = blocklights[i][1] = blocklights[i][2] = LIGHT_FULL;
+			blocklights[i] = LM_LIGHT_MAX;
 		return;
 	}
 
-	memset( blocklights, 0, sizeof( blocklights[0] ) * size );
+	memset( blocklights, 0, sizeof( uint ) * size );
 
 	// add all the lightmaps
 	for( int map = 0; map < MAXLIGHTMAPS && surf->samples; map++ )
@@ -209,26 +208,20 @@ static void R_BuildLightMap( void )
 		uint scale = g_lightstylevalue[surf->styles[map]];
 
 		for( int i = 0; i < size; i++ )
-		{
-			blocklights[i][0] += lm[i].r * scale;
-			blocklights[i][1] += lm[i].g * scale;
-			blocklights[i][2] += lm[i].b * scale;
-		}
+			blocklights[i] += ( lm[i].r + lm[i].g + lm[i].b ) * scale;
 	}
 
 	// add all the dynamic lights
 	if( surf->dlightframe == tr.framecount )
 		R_AddDynamicLights( surf );
 
-	// through the light gamma
+	// the average of the three colours through the light gamma, to 0..31 with 8
+	// bits of fraction
 	for( int i = 0; i < size; i++ )
 	{
-		for( int c = 0; c < 3; c++ )
-		{
-			const uint light = LightToTexGamma( bound( 0, blocklights[i][c] >> 6, 1023 ));
+		const uint light = LightToTexGamma( Q_min( blocklights[i] / 3 >> 6, 1023 ));
 
-			blocklights[i][c] = Q_max( light * LIGHT_FULL / 1023, LM_LIGHT_MIN );
-		}
+		blocklights[i] = Q_max( light * LM_LIGHT_MAX / 1023, LM_LIGHT_MIN );
 	}
 }
 
@@ -289,89 +282,6 @@ static texture_t *R_TextureAnimation( msurface_t *s )
 
 /*
 ===============
-R_DrawSurfaceBlock
-
-A column of blocks of the lit texture: the light is known at the blocks' corners,
-and straight between them
-===============
-*/
-static inline __attribute__(( always_inline )) void R_LightBlock( pixel_t *restrict dest, const pixel_t *restrict source, const int *restrict tl, const int *restrict tr, const int *restrict bl, const int *restrict br, const int tstep, const int rowbytes, const int shift )
-{
-	const int size = 1 << shift;
-	int left[3], right[3], leftstep[3], rightstep[3];
-
-	for( int c = 0; c < 3; c++ )
-	{
-		left[c] = tl[c];
-		right[c] = tr[c];
-		leftstep[c] = ( bl[c] - tl[c] ) >> shift;
-		rightstep[c] = ( br[c] - tr[c] ) >> shift;
-	}
-
-	for( int i = 0; i < size; i++ )
-	{
-		const int rstep = ( left[0] - right[0] ) >> shift;
-		const int gstep = ( left[1] - right[1] ) >> shift;
-		const int bstep = ( left[2] - right[2] ) >> shift;
-
-		// from the right
-		const int r = right[0] + rstep * ( size - 1 ), g = right[1] + gstep * ( size - 1 ), b = right[2] + bstep * ( size - 1 );
-
-		for( int x = 0; x < size; x++ )
-			dest[x] = PIXEL_LIT( source[x], r - rstep * x, g - gstep * x, b - bstep * x );
-
-		for( int c = 0; c < 3; c++ )
-		{
-			left[c] += leftstep[c];
-			right[c] += rightstep[c];
-		}
-		source += tstep;
-		dest += rowbytes;
-	}
-}
-
-static void R_DrawSurfaceBlock( qboolean worldluxels )
-{
-	const pixel_t *source = pbasesource;
-	pixel_t       *dest = prowdestbase;
-	const int     tstep = sourcetstep, rowbytes = surfrowbytes;
-	int           lightpos = 0;
-
-	for( int v = 0; v < r_numvblocks; v++ )
-	{
-		const blocklight_t *top, *bottom;
-
-		if( worldluxels )
-		{
-			// does not draw the lightmap correctly, but scales it correctly. Better than nothing
-			top = &r_lightptr[( lightpos / r_lightwidth ) * r_lightwidth];
-			lightpos += r_lightwidth / worldlux_s;
-			bottom = &r_lightptr[( lightpos / r_lightwidth ) * r_lightwidth];
-		}
-		else
-		{
-			top = &r_lightptr[v * r_lightwidth];
-			bottom = top + r_lightwidth;
-		}
-
-		// (a copy for each of the usual sizes)
-		switch( blockdivshift )
-		{
-		case 4: R_LightBlock( dest, source, top[0], top[1], bottom[0], bottom[1], tstep, rowbytes, 4 ); break;
-		case 3: R_LightBlock( dest, source, top[0], top[1], bottom[0], bottom[1], tstep, rowbytes, 3 ); break;
-		case 2: R_LightBlock( dest, source, top[0], top[1], bottom[0], bottom[1], tstep, rowbytes, 2 ); break;
-		default: R_LightBlock( dest, source, top[0], top[1], bottom[0], bottom[1], tstep, rowbytes, blockdivshift ); break;
-		}
-
-		source += tstep << blockdivshift;
-		dest += rowbytes << blockdivshift;
-		if( source >= r_sourcemax )
-			source -= r_stepback;
-	}
-}
-
-/*
-===============
 R_DrawSurface
 ===============
 */
@@ -383,6 +293,7 @@ void R_DrawSurface( void )
 	int     soffset, basetoffset, texwidth;
 	int     horzblockstep;
 	pixel_t *pcolumndest;
+	void    (*pblockdrawer)( void );
 	image_t *mt;
 	uint    sample_size, sample_bits, sample_pot;
 
@@ -408,10 +319,14 @@ void R_DrawSurface( void )
 
 	r_source = mt->pixels[r_drawsurf.surfmip];
 
+// the fractional light values should range from 0 to (VID_GRADES - 1) << 16
+// from a source range of 0 - 255
+
 	texwidth = mt->width >> r_drawsurf.surfmip;
 
 	blocksize = sample_pot >> r_drawsurf.surfmip;
 	blockdivshift = sample_bits - r_drawsurf.surfmip;
+	blockdivmask = ( 1 << blockdivshift ) - 1;
 
 	if( sample_size == 16 )
 		r_lightwidth = ( r_drawsurf.surf->info->lightextents[0] >> 4 ) + 1;
@@ -423,6 +338,11 @@ void R_DrawSurface( void )
 
 
 // ==============================
+
+	if( sample_size == 16 )
+		pblockdrawer = surfmiptable[r_drawsurf.surfmip];
+	else
+		pblockdrawer = R_DrawSurfaceBlock8_Generic;
 
 // TODO: only needs to be set when there is a display settings change
 	horzblockstep = blocksize;
@@ -464,7 +384,7 @@ void R_DrawSurface( void )
 
 			pbasesource = basetptr + soffset;
 
-			R_DrawSurfaceBlock( true );
+			R_DrawSurfaceBlock8_World();
 
 			soffset = soffset + blocksize;
 			if( soffset >= smax )
@@ -493,7 +413,7 @@ void R_DrawSurface( void )
 
 		pbasesource = basetptr + soffset;
 
-		R_DrawSurfaceBlock( false );
+		( *pblockdrawer )();
 
 		soffset = soffset + blocksize;
 		if( soffset >= smax )
@@ -507,6 +427,340 @@ void R_DrawSurface( void )
 
 
 // =============================================================================
+
+// 32 light levels alone show as steps on a dark wall: an ordered pattern, fixed to
+// the texture, mixes the two nearest ones (light is 0..31 with 8 bits of fraction)
+static const uint lm_dither[4][4] =
+{
+	{   0, 128,  32, 160 },
+	{ 192,  64, 224,  96 },
+	{  48, 176,  16, 144 },
+	{ 240, 112, 208,  80 },
+};
+#define BLEND_LM( pix, light ) PIXEL_LIT( pix, ( light ) + lm_dither[i & 3][b & 3] )
+
+/*
+================
+R_DrawSurfaceBlock8_World
+
+Does not draw lightmap correclty, but scale it correctly. Better than nothing
+================
+*/
+void R_DrawSurfaceBlock8_World( void )
+{
+	int     v, i, b;
+	uint    lightstep, lighttemp, light;
+	pixel_t pix, *psource, *prowdest;
+	int     lightpos = 0;
+
+	psource = pbasesource;
+	prowdest = prowdestbase;
+
+	for( v = 0; v < r_numvblocks; v++ )
+	{
+		// FIXME: make these locals?
+		// FIXME: use delta rather than both right and left, like ASM?
+		lightleft = r_lightptr[( lightpos / r_lightwidth ) * r_lightwidth];
+		lightright = r_lightptr[( lightpos / r_lightwidth ) * r_lightwidth + 1];
+		lightpos += r_lightwidth / worldlux_s;
+		lightleftstep = ( r_lightptr[( lightpos / r_lightwidth ) * r_lightwidth] - lightleft ) >> ( 4 - r_drawsurf.surfmip );
+		lightrightstep = ( r_lightptr[( lightpos / r_lightwidth ) * r_lightwidth + 1] - lightright ) >> ( 4 - r_drawsurf.surfmip );
+
+		for( i = 0; i < blocksize; i++ )
+		{
+			lighttemp = lightleft - lightright;
+			lightstep = lighttemp >> ( 4 - r_drawsurf.surfmip );
+
+			light = lightright;
+
+			for( b = blocksize - 1; b >= 0; b-- )
+			{
+				// pix = psource[(uint)(b * worldlux_s)];
+				pix = psource[b];
+				prowdest[b] = BLEND_LM( pix, light );
+				if( pix == TRANSPARENT_COLOR )
+					prowdest[b] = TRANSPARENT_COLOR;
+				// ((unsigned char *)vid.colormap)
+				// [(light & 0xFF00) + pix];
+				light += lightstep;
+			}
+
+			psource += sourcetstep;
+			lightright += lightrightstep;
+			lightleft += lightleftstep;
+			prowdest += surfrowbytes;
+		}
+
+		if( psource >= r_sourcemax )
+			psource -= r_stepback;
+	}
+}
+
+
+/*
+================
+R_DrawSurfaceBlock8_Generic
+================
+*/
+void R_DrawSurfaceBlock8_Generic( void )
+{
+	int     v, i, b;
+	uint    lightstep, lighttemp, light;
+	pixel_t pix, *psource, *prowdest;
+
+	psource = pbasesource;
+	prowdest = prowdestbase;
+
+	for( v = 0; v < r_numvblocks; v++ )
+	{
+		// FIXME: make these locals?
+		// FIXME: use delta rather than both right and left, like ASM?
+		lightleft = r_lightptr[0];
+		lightright = r_lightptr[1];
+		r_lightptr += r_lightwidth;
+		lightleftstep = ( r_lightptr[0] - lightleft ) >> ( 4 - r_drawsurf.surfmip );
+		lightrightstep = ( r_lightptr[1] - lightright ) >> ( 4 - r_drawsurf.surfmip );
+
+		for( i = 0; i < blocksize; i++ )
+		{
+			lighttemp = lightleft - lightright;
+			lightstep = lighttemp >> ( 4 - r_drawsurf.surfmip );
+
+			light = lightright;
+
+			for( b = blocksize - 1; b >= 0; b-- )
+			{
+				pix = psource[b];
+				prowdest[b] = BLEND_LM( pix, light );
+				if( pix == TRANSPARENT_COLOR )
+					prowdest[b] = TRANSPARENT_COLOR;
+				// ((unsigned char *)vid.colormap)
+				// [(light & 0xFF00) + pix];
+				light += lightstep;
+			}
+
+			psource += sourcetstep;
+			lightright += lightrightstep;
+			lightleft += lightleftstep;
+			prowdest += surfrowbytes;
+		}
+
+		if( psource >= r_sourcemax )
+			psource -= r_stepback;
+	}
+}
+
+
+/*
+================
+R_DrawSurfaceBlock8_mip0
+================
+*/
+void R_DrawSurfaceBlock8_mip0( void )
+{
+	int     v, i, b;
+	uint    lightstep, lighttemp, light;
+	pixel_t pix, *psource, *prowdest;
+
+	psource = pbasesource;
+	prowdest = prowdestbase;
+
+	for( v = 0; v < r_numvblocks; v++ )
+	{
+		// FIXME: make these locals?
+		// FIXME: use delta rather than both right and left, like ASM?
+		lightleft = r_lightptr[0];
+		lightright = r_lightptr[1];
+		r_lightptr += r_lightwidth;
+		lightleftstep = ( r_lightptr[0] - lightleft ) >> 4;
+		lightrightstep = ( r_lightptr[1] - lightright ) >> 4;
+
+		for( i = 0; i < 16; i++ )
+		{
+			lighttemp = lightleft - lightright;
+			lightstep = lighttemp >> 4;
+
+			light = lightright;
+
+			for( b = 15; b >= 0; b-- )
+			{
+				pix = psource[b];
+				prowdest[b] = BLEND_LM( pix, light );
+				if( pix == TRANSPARENT_COLOR )
+					prowdest[b] = TRANSPARENT_COLOR;
+
+				// pix;
+				// ((unsigned char *)vid.colormap)
+				// [(light & 0xFF00) + pix];
+				light += lightstep;
+			}
+
+			psource += sourcetstep;
+			lightright += lightrightstep;
+			lightleft += lightleftstep;
+			prowdest += surfrowbytes;
+		}
+
+		if( psource >= r_sourcemax )
+			psource -= r_stepback;
+	}
+}
+
+
+/*
+================
+R_DrawSurfaceBlock8_mip1
+================
+*/
+void R_DrawSurfaceBlock8_mip1( void )
+{
+	int     v, i, b;
+	uint    lightstep, lighttemp, light;
+	pixel_t pix, *psource, *prowdest;
+
+	psource = pbasesource;
+	prowdest = prowdestbase;
+
+	for( v = 0; v < r_numvblocks; v++ )
+	{
+		// FIXME: make these locals?
+		// FIXME: use delta rather than both right and left, like ASM?
+		lightleft = r_lightptr[0];
+		lightright = r_lightptr[1];
+		r_lightptr += r_lightwidth;
+		lightleftstep = ( r_lightptr[0] - lightleft ) >> 3;
+		lightrightstep = ( r_lightptr[1] - lightright ) >> 3;
+
+		for( i = 0; i < 8; i++ )
+		{
+			lighttemp = lightleft - lightright;
+			lightstep = lighttemp >> 3;
+
+			light = lightright;
+
+			for( b = 7; b >= 0; b-- )
+			{
+				pix = psource[b];
+				prowdest[b] = BLEND_LM( pix, light );
+				// ((unsigned char *)vid.colormap)
+				// [(light & 0xFF00) + pix];
+				light += lightstep;
+			}
+
+			psource += sourcetstep;
+			lightright += lightrightstep;
+			lightleft += lightleftstep;
+			prowdest += surfrowbytes;
+		}
+
+		if( psource >= r_sourcemax )
+			psource -= r_stepback;
+	}
+}
+
+
+/*
+================
+R_DrawSurfaceBlock8_mip2
+================
+*/
+void R_DrawSurfaceBlock8_mip2( void )
+{
+	int     v, i, b;
+	uint    lightstep, lighttemp, light;
+	pixel_t pix, *psource, *prowdest;
+
+	psource = pbasesource;
+	prowdest = prowdestbase;
+
+	for( v = 0; v < r_numvblocks; v++ )
+	{
+		// FIXME: make these locals?
+		// FIXME: use delta rather than both right and left, like ASM?
+		lightleft = r_lightptr[0];
+		lightright = r_lightptr[1];
+		r_lightptr += r_lightwidth;
+		lightleftstep = ( r_lightptr[0] - lightleft ) >> 2;
+		lightrightstep = ( r_lightptr[1] - lightright ) >> 2;
+
+		for( i = 0; i < 4; i++ )
+		{
+			lighttemp = lightleft - lightright;
+			lightstep = lighttemp >> 2;
+
+			light = lightright;
+
+			for( b = 3; b >= 0; b-- )
+			{
+				pix = psource[b];
+				prowdest[b] = BLEND_LM( pix, light );
+				// ((unsigned char *)vid.colormap)
+				// [(light & 0xFF00) + pix];
+				light += lightstep;
+			}
+
+			psource += sourcetstep;
+			lightright += lightrightstep;
+			lightleft += lightleftstep;
+			prowdest += surfrowbytes;
+		}
+
+		if( psource >= r_sourcemax )
+			psource -= r_stepback;
+	}
+}
+
+
+/*
+================
+R_DrawSurfaceBlock8_mip3
+================
+*/
+void R_DrawSurfaceBlock8_mip3( void )
+{
+	int     v, i, b;
+	uint    lightstep, lighttemp, light;
+	pixel_t pix, *psource, *prowdest;
+
+	psource = pbasesource;
+	prowdest = prowdestbase;
+
+	for( v = 0; v < r_numvblocks; v++ )
+	{
+		// FIXME: make these locals?
+		// FIXME: use delta rather than both right and left, like ASM?
+		lightleft = r_lightptr[0];
+		lightright = r_lightptr[1];
+		r_lightptr += r_lightwidth;
+		lightleftstep = ( r_lightptr[0] - lightleft ) >> 1;
+		lightrightstep = ( r_lightptr[1] - lightright ) >> 1;
+
+		for( i = 0; i < 2; i++ )
+		{
+			lighttemp = lightleft - lightright;
+			lightstep = lighttemp >> 1;
+
+			light = lightright;
+
+			for( b = 1; b >= 0; b-- )
+			{
+				pix = psource[b];
+				prowdest[b] = BLEND_LM( pix, light );
+				// ((unsigned char *)vid.colormap)
+				// [(light & 0xFF00) + pix];
+				light += lightstep;
+			}
+
+			psource += sourcetstep;
+			lightright += lightrightstep;
+			lightleft += lightleftstep;
+			prowdest += surfrowbytes;
+		}
+
+		if( psource >= r_sourcemax )
+			psource -= r_stepback;
+	}
+}
 
 // ============================================================================
 /*
@@ -527,11 +781,11 @@ void R_InitCaches( void )
 	}
 	else
 	{
-		size = 32 * 1024 * 1024; // there is plenty: lit surfaces stay when the player turns around
+		size = SURFCACHE_SIZE_AT_320X240 * 2;
 
 		pix = vid.width * vid.height * 2;
-		if( pix > 1920 * 1200 )
-			size += ( pix - 1920 * 1200 ) * 6;
+		if( pix > 64000 )
+			size += ( pix - 64000 ) * 3;
 	}
 
 	// round up to page size
@@ -577,13 +831,6 @@ void D_FlushCaches( void )
 	sc_base->size = sc_size;
 }
 
-// a block is about to be reused: what is still to be drawn from it comes first
-static void D_SCFree( surfcache_t *c )
-{
-	R_FinishSpans( c->batch );
-	*c->owner = NULL;
-}
-
 /*
 =================
 D_SCAlloc
@@ -601,7 +848,7 @@ static surfcache_t     *D_SCAlloc( int width, int size )
 		gEngfuncs.Host_Error( "%s: bad cache size %d\n", __func__, size );
 
 	size = offsetof( surfcache_t, data ) + size;
-	size = ( size + 15 ) & ~15;
+	size = ( size + 3 ) & ~3;
 	if( size > sc_size )
 		gEngfuncs.Host_Error( "%s: %i > cache size of %i", __func__, size, sc_size );
 
@@ -620,7 +867,7 @@ static surfcache_t     *D_SCAlloc( int width, int size )
 // colect and free surfcache_t blocks until the rover block is large enough
 	new = sc_rover;
 	if( sc_rover->owner )
-		D_SCFree( sc_rover );
+		*sc_rover->owner = NULL;
 
 	while( new->size < size )
 	{
@@ -629,7 +876,7 @@ static surfcache_t     *D_SCAlloc( int width, int size )
 		if( !sc_rover )
 			gEngfuncs.Host_Error( "%s: hit the end of memory", __func__ );
 		if( sc_rover->owner )
-			D_SCFree( sc_rover );
+			*sc_rover->owner = NULL;
 
 		new->size += sc_rover->size;
 		new->next = sc_rover->next;
@@ -655,7 +902,6 @@ static surfcache_t     *D_SCAlloc( int width, int size )
 		new->height = ( size - sizeof( *new ) + sizeof( new->data )) / width;
 
 	new->owner = NULL; // should be set properly after return
-	new->batch = 0;
 
 	if( d_roverwrapped )
 	{
@@ -671,27 +917,9 @@ static surfcache_t     *D_SCAlloc( int width, int size )
 }
 
 // =============================================================================
-// the light at a point of the surface being drawn
-static void R_SurfaceLight( int x, int y, uint light[3] )
-{
-	const int size = blocksize;
-	const int bx = Q_min( x >> blockdivshift, r_lightwidth - 2 ), by = y >> blockdivshift;
-	const int fx = x - bx * size, fy = y & ( size - 1 );
-	const blocklight_t *top = &blocklights[by * r_lightwidth + bx], *bottom = top + r_lightwidth;
-
-	for( int c = 0; c < 3; c++ )
-	{
-		const int l = top[0][c] * ( size - fx ) + top[1][c] * fx;
-		const int m = bottom[0][c] * ( size - fx ) + bottom[1][c] * fx;
-
-		light[c] = (( l >> blockdivshift ) * ( size - fy ) + ( m >> blockdivshift ) * fy ) >> blockdivshift;
-	}
-}
-
 static void R_DrawSurfaceDecals( void )
 {
 	msurface_t *fa = r_drawsurf.surf;
-	const qboolean lit = !FBitSet( fa->flags, SURF_CONVEYOR ) && !FBitSet( fa->texinfo->flags, TEX_WORLD_LUXELS ) && r_lightwidth >= 2;
 
 	for( decal_t *p = fa->pdecals; p; p = p->pnext )
 	{
@@ -731,10 +959,7 @@ static void R_DrawSurfaceDecals( void )
 		if( x < 0 )
 		{
 			s1 += ( -x ) * ( s2 - s1 ) / w;
-			w += x; // (or it is stretched)
 			x = 0;
-			if( w < 1 )
-				continue;
 		}
 		if( x + w > r_drawsurf.surfwidth )
 		{
@@ -757,7 +982,7 @@ static void R_DrawSurfaceDecals( void )
 		if( t2 > tex->height )
 			t2 = tex->height;
 
-		if( !tex->pixels[0] || s1 >= s2 || t1 >= t2 || w <= 0 || h <= 0 )
+		if( !tex->pixels[0] || s1 >= s2 || t1 >= t2 || !w )
 			continue;
 
 		if( tex->alpha_pixels )
@@ -795,20 +1020,29 @@ static void R_DrawSurfaceDecals( void )
 				for( u = 0; u < w; u++ )
 				{
 					pixel_t src = source[f >> 16];
-					const uint alpha = transparent ? PIXEL_A( src ) : 255;
-
+					int     alpha = 7;
 					f += fstep;
-					if( alpha == 0 || dest[u] == TRANSPARENT_COLOR )
+
+					if( transparent )
+					{
+						alpha = src >> 13;
+						src = PIXEL_UNPACK_ALPHA( src );
+					}
+
+					if( alpha <= 0 )
 						continue;
 
-					if( lit )
+					if( alpha < 7 )        // && (vid.rendermode == kRenderTransAlpha || vid.rendermode == kRenderTransTexture ) )
 					{
-						uint light[3];
+						pixel_t screen = dest[u];         //  | 0xff & screen & src ;
+						if( screen == TRANSPARENT_COLOR )
+							continue;
+						dest[u] = BLEND_ALPHA( alpha, src, screen );
 
-						R_SurfaceLight( x + u, y + v, light );
-						src = PIXEL_LIT( src, light[0], light[1], light[2] );
 					}
-					dest[u] = BLEND_ALPHA( alpha, src, dest[u] );
+					else
+						dest[u] = src;
+
 				}
 			}
 			dest += r_drawsurf.rowbytes;
@@ -822,10 +1056,10 @@ static qboolean R_LightMapFits( const msurface_t *surf )
 	const mextrasurf_t *info = surf->info;
 	const int sample_size = gEngfuncs.Mod_SampleSizeForFace( surf );
 	const int tmax = ( info->lightextents[1] / sample_size ) + 1;
-	const int smax = ( info->lightextents[0] / sample_size ) + 1;
+	int smax = ( info->lightextents[0] / sample_size ) + 1;
 
 	if( FBitSet( surf->flags, SURF_CONVEYOR ))
-		return smax > 0 && tmax > 0 && R_ConveyorLights( surf ) <= ARRAYSIZE( blocklights );
+		smax = ( info->lightextents[0] * 3 / sample_size ) + 1;
 
 	return smax > 0 && tmax > 0 && smax <= ARRAYSIZE( blocklights ) / tmax;
 }
@@ -837,18 +1071,13 @@ D_CacheSurface
 returns NULL for surfaces that can't be lit through blocklights
 ================
 */
-int r_newtexels; // drawn for the first time, in this frame
-
 surfcache_t *D_CacheSurface( msurface_t *surface, int miplevel )
 {
-	image_t *image = R_GetTexture( R_TextureAnimation( surface )->gl_texturenum );
-	surfcache_t *cache = CACHESPOT( surface )[miplevel];
-	int width, height;
-
-	// already done for this frame? (brush models are cut up by the world's walls, and
-	// each piece of a surface asks)
-	if( cache && cache->frame == tr.framecount && cache->entity == RI.currententity && cache->builtimage == image )
-		return cache;
+	surfcache_t *cache;
+//
+// if the surface is animating or flashing, flush the cache
+//
+	r_drawsurf.image = R_GetTexture( R_TextureAnimation( surface )->gl_texturenum );
 
 	// does not support conveyors with world luxels now
 	if( surface->texinfo->flags & TEX_WORLD_LUXELS )
@@ -856,39 +1085,47 @@ surfcache_t *D_CacheSurface( msurface_t *surface, int miplevel )
 
 	if( surface->flags & SURF_CONVEYOR )
 	{
-		const int sample_size = LM_SAMPLE_SIZE_AUTO( surface );
-
-		// (a job for the other size may still be reading these)
-		R_FlushSpans();
 		if( miplevel >= 1 )
 		{
-			surface->extents[0] = surface->info->lightextents[0] * sample_size * 2;
-			surface->info->lightmapmins[0] = -surface->info->lightextents[0] * sample_size;
+			surface->extents[0] = surface->info->lightextents[0] * LM_SAMPLE_SIZE_AUTO( r_drawsurf.surf ) * 2;
+			surface->info->lightmapmins[0] = -surface->info->lightextents[0] * LM_SAMPLE_SIZE_AUTO( r_drawsurf.surf );
 		}
 		else
 		{
-			surface->extents[0] = surface->info->lightextents[0] * sample_size;
-			surface->info->lightmapmins[0] = -surface->info->lightextents[0] * sample_size / 2;
+			surface->extents[0] = surface->info->lightextents[0] * LM_SAMPLE_SIZE_AUTO( r_drawsurf.surf );
+			surface->info->lightmapmins[0] = -surface->info->lightextents[0] * LM_SAMPLE_SIZE_AUTO( r_drawsurf.surf ) / 2;
 		}
 	}
+	/// todo: port this
+	// r_drawsurf.lightadj[0] = r_newrefdef.lightstyles[surface->styles[0]].white*128;
+	// r_drawsurf.lightadj[1] = r_newrefdef.lightstyles[surface->styles[1]].white*128;
+	// r_drawsurf.lightadj[2] = r_newrefdef.lightstyles[surface->styles[2]].white*128;
+	// r_drawsurf.lightadj[3] = r_newrefdef.lightstyles[surface->styles[3]].white*128;
 
-	// in a dynamic light: then it is drawn again in the next frame too, without it or
-	// with it elsewhere
-	const qboolean dlight = surface->dlightframe == tr.framecount && surface->dlightbits;
-	qboolean changed = dlight;
+//
+// see if the cache holds apropriate data
+//
+	cache = CACHESPOT( surface )[miplevel];
 
-	// a lamp that changed: that is once. (Upstream took it for a dynamic light, and drew
-	// everything it lights a second time, as well as in the light of an explosion past)
+	// check for lightmap modification
 	for( int maps = 0; maps < MAXLIGHTMAPS && surface->styles[maps] != 255; maps++ )
 	{
 		if( g_lightstylevalue[surface->styles[maps]] != surface->cached_light[maps] )
-			changed = true;
+		{
+			surface->dlightframe = tr.framecount;
+		}
 	}
 
-	if( cache && !cache->dlight && !changed && cache->image == image )
+
+	if( cache && !cache->dlight && surface->dlightframe != tr.framecount
+	    && cache->image == r_drawsurf.image
+	    && cache->lightadj[0] == r_drawsurf.lightadj[0]
+	    && cache->lightadj[1] == r_drawsurf.lightadj[1]
+	    && cache->lightadj[2] == r_drawsurf.lightadj[2]
+	    && cache->lightadj[3] == r_drawsurf.lightadj[3] )
 		return cache;
 
-	if( changed )
+	if( surface->dlightframe == tr.framecount )
 	{
 		// invalidate dlight cache
 		for( int i = 0; i < 4; i++ )
@@ -903,74 +1140,55 @@ surfcache_t *D_CacheSurface( msurface_t *surface, int miplevel )
 //
 // determine shape of surface
 //
+	surfscale = 1.0 / ( 1 << miplevel );
+	r_drawsurf.surfmip = miplevel;
 	if( surface->flags & SURF_CONVEYOR )
-		width = surface->extents[0] >> miplevel;
+		r_drawsurf.surfwidth = surface->extents[0] >> miplevel;
 	else
-		width = surface->info->lightextents[0] >> miplevel;
-	height = surface->info->lightextents[1] >> miplevel;
+		r_drawsurf.surfwidth = surface->info->lightextents[0] >> miplevel;
+	r_drawsurf.rowbytes = r_drawsurf.surfwidth;
+	r_drawsurf.surfheight = surface->info->lightextents[1] >> miplevel;
 
 	// use texture space if world luxels used
 	if( surface->texinfo->flags & TEX_WORLD_LUXELS )
 	{
-		width = surface->extents[0] >> miplevel;
-		height = surface->extents[1] >> miplevel;
+		r_drawsurf.surfwidth = surface->extents[0] >> miplevel;
+		r_drawsurf.rowbytes = r_drawsurf.surfwidth;
+		r_drawsurf.surfheight = surface->extents[1] >> miplevel;
 	}
+
 
 //
 // allocate memory if needed
 //
 	if( !cache ) // if a texture just animated, don't reallocate it
 	{
-		cache = D_SCAlloc( width, width * height * sizeof( pixel_t ));
-		r_newtexels += width * height;
+		cache = D_SCAlloc( r_drawsurf.surfwidth,
+				   r_drawsurf.surfwidth * r_drawsurf.surfheight * 2 );
 		CACHESPOT( surface )[miplevel] = cache;
 		cache->owner = &CACHESPOT( surface )[miplevel];
-		cache->mipscale = 1.0 / ( 1 << miplevel );
+		cache->mipscale = surfscale;
 	}
-	else R_FinishSpans( cache->batch ); // it is about to change (another light, another entity's texture)
 
-	cache->dlight = dlight;
-	cache->image = cache->builtimage = image;
-	cache->frame = tr.framecount;
-	cache->entity = RI.currententity;
+	if( surface->dlightframe == tr.framecount )
+		cache->dlight = 1;
+	else
+		cache->dlight = 0;
+
+	r_drawsurf.surfdat = (pixel_t *)cache->data;
+
+	cache->image = r_drawsurf.image;
+	cache->lightadj[0] = r_drawsurf.lightadj[0];
+	cache->lightadj[1] = r_drawsurf.lightadj[1];
+	cache->lightadj[2] = r_drawsurf.lightadj[2];
+	cache->lightadj[3] = r_drawsurf.lightadj[3];
 	R_UpdateSurfaceCachedLight( surface );
-
 //
-// draw and light the surface texture: before it is drawn from, by whoever has time
+// draw and light the surface texture
 //
-	surfjob_t *job = R_QueueSurface();
+	r_drawsurf.surf = surface;
 
-	job->surf = surface;
-	job->cache = cache;
-	job->image = image;
-	job->mip = miplevel;
-	job->width = width;
-	job->height = height;
-	job->moved = !tr.modelviewIdentity;
-	if( job->moved )
-		Matrix4x4_Copy( job->matrix, RI.objectMatrix );
-
-	return cache;
-}
-
-/*
-================
-R_BuildSurface
-
-On any thread
-================
-*/
-void R_BuildSurface( const surfjob_t *job )
-{
-	r_drawsurf.surf = job->surf;
-	r_drawsurf.image = job->image;
-	r_drawsurf.surfmip = job->mip;
-	r_drawsurf.surfwidth = r_drawsurf.rowbytes = job->width;
-	r_drawsurf.surfheight = job->height;
-	r_drawsurf.surfdat = (pixel_t *)job->cache->data;
-	r_drawsurfmoved = job->moved;
-	if( job->moved )
-		Matrix4x4_Copy( r_drawsurfmatrix, job->matrix );
+	// c_surf++;
 
 	// calculate the lightings
 	R_BuildLightMap( );
@@ -978,4 +1196,8 @@ void R_BuildSurface( const surfjob_t *job )
 	// rasterize the surface into the cache
 	R_DrawSurface();
 	R_DrawSurfaceDecals();
+
+	return cache;
 }
+
+

@@ -79,9 +79,7 @@ typedef int fixed16_t;
 
 // ===================================================================
 
-// alpha, red, green, blue, 8 bits each: the screen's own format. In textures alpha 0
-// is "nothing here" (TRANSPARENT_COLOR); everything else has 255, but alpha_pixels
-typedef uint32_t pixel_t;
+typedef unsigned short pixel_t;
 
 typedef struct vrect_s
 {
@@ -89,19 +87,21 @@ typedef struct vrect_s
 	struct vrect_s *pnext;
 } vrect_t;
 
-#define COLOR_WHITE 0xFFFFFFFFu
+#define COLOR_WHITE 0xFFFF
 // #define SEPARATE_BLIT
 typedef struct
 {
-	pixel_t      *buffer;                           // the frame: the platform's own, if it can be drawn into
-	const pixel_t *last;                            // the frame before
-	qboolean     stale;                             // buffer isn't that one, and wasn't drawn in yet: R_KeepPicture
+	pixel_t      *buffer;                           // invisible buffer
+	pixel_t      colormap[32 * 65536];              // a pixel at each light level
+	pixel_t      screen[256 * 256];                 // pixel -> the screen's own (16 and 32 bits)
+	unsigned int screen32[256 * 256];
+	byte         encode5[256];                      // shown value (0..255) -> a channel's bits
+	byte         encode6[256];
 	pixel_t      color;
-	uint         tint[3];                           // triangles: the last vertex's colour at full brightness (0..256)
 	qboolean     is2d;
 	float        offset2d[2];
 	byte         alpha;
-	float        given[4];                          // color and alpha as they were given
+	byte         rgba[4];                           // color and alpha as they were given
 
 	// maybe compute colormask for minor byte?
 	int          rendermode;
@@ -277,15 +277,6 @@ extern gl_globals_t   tr;
 #define r_numEntities ( tr.draw_list->num_solid_entities + tr.draw_list->num_trans_entities )
 #define r_numStatics  ( r_stats.c_client_ents )
 
-#define SMALL_PICTURES 3
-
-typedef struct
-{
-	short   how[6];  // drawn at this size, this part of it
-	uint    used;    // when, last
-	pixel_t *pixels; // like that, if it was so twice
-} smallpic_t;
-
 typedef struct image_s
 {
 	char           name[256];       // game path, including extension (can be store image programs)
@@ -308,8 +299,6 @@ typedef struct image_s
 
 	pixel_t        *pixels[4];                              // mip levels
 	pixel_t        *alpha_pixels;                           // mip levels
-
-	smallpic_t     small[SMALL_PICTURES];                   // see R_SmallPicture
 
 	uint           hashValue;
 	struct image_s *nextHash;
@@ -413,33 +402,27 @@ void Mod_StudioLoadTextures( model_t *mod, void *data );
 void Mod_StudioUnloadTextures( void *data );
 
 //
-// r_spans.c
+// r_polyse.c
 //
-typedef enum
+// !!! if this is changed, it must be changed in asm_draw.h too !!!
+typedef struct
 {
-	TRI_FILL,             // opaque, and into the depth buffer
-	TRI_BLENDED,          // the colour's alpha
-	TRI_TEXTURE_BLENDED,  // the texture's alpha (in 2D the colour's too)
-	TRI_ADDITIVE,
-	TRI_TEXTURE_ADDITIVE, // by the texture's alpha
-	TRI_GLOW,             // additive, in front of everything
-	TRI_ENTITY_BLENDED,   // the entity's alpha, no light
-} triangle_style_t;
+	void    *pdest;
+	short   *pz;
+	int     count;
+	pixel_t *ptex;
+	int     sfrac, tfrac, light, zi;
+} spanpackage_t;
 
-typedef enum
-{
-	SPAN_SOLID,
-	SPAN_FILTERED,        // sw_texfilt
-	SPAN_FLAT,            // one colour
-	SPAN_SKY,
-	SPAN_ALPHA,           // with holes
-	SPAN_BLEND,
-	SPAN_ADD,
-	SPAN_TURB,            // liquids
-	SPAN_TURB_BLEND,
-} span_style_t;
-
-extern triangle_style_t r_tristyle; // of the next triangles
+extern void (*d_pdrawspans)( spanpackage_t * );
+void R_PolysetFillSpans8( spanpackage_t * );
+void R_PolysetDrawSpans8_33( spanpackage_t * );
+void R_PolysetDrawSpansConstant8_33( spanpackage_t *pspanpackage );
+void R_PolysetDrawSpansTextureBlended( spanpackage_t *pspanpackage );
+void R_PolysetDrawSpansBlended( spanpackage_t *pspanpackage );
+void R_PolysetDrawSpansAdditive( spanpackage_t *pspanpackage );
+void R_PolysetDrawSpansTextureAdditive( spanpackage_t *pspanpackage );
+void R_PolysetDrawSpansGlow( spanpackage_t *pspanpackage );
 
 // #include "vid_common.h"
 
@@ -487,7 +470,6 @@ void TriRenderMode( int mode );
 void TriBegin( int mode );
 void TriEnd( void );
 void TriTexCoord2f( float u, float v );
-extern qboolean tri_color_valid;
 void TriVertex3fv( const float *v );
 void TriVertex3f( float x, float y, float z );
 void TriColor4f( float r, float g, float b, float a );
@@ -555,7 +537,7 @@ static inline uint LinearGammaTable( uint b )
 #define WORLDMODEL ( gp_cl->models[1] )
 
 // todo: gl_cull.c
-qboolean R_CullModel( const cl_entity_t *e, const vec3_t absmin, const vec3_t absmax );
+#define R_CullModel( ... ) 0
 
 // softrender defs
 
@@ -598,7 +580,7 @@ qboolean R_CullModel( const cl_entity_t *e, const vec3_t absmin, const vec3_t ab
 #define PARTICLE_Z_CLIP 8.0
 
 // !!! must be kept the same as in quakeasm.h !!!
-#define TRANSPARENT_COLOR 0u
+#define TRANSPARENT_COLOR 0x0349       // 0xFF
 
 
 // !!! if this is changed, it must be changed in d_ifacea.h too !!!
@@ -615,6 +597,7 @@ qboolean R_CullModel( const cl_entity_t *e, const vec3_t absmin, const vec3_t ab
 #define MINEDGES         NUMSTACKEDGES
 #define NUMSTACKSURFACES 2000
 #define MINSURFACES      NUMSTACKSURFACES
+#define MAXSPANS         6000
 
 // flags in finalvert_t.flags
 #define ALIAS_LEFT_CLIP    0x0001
@@ -794,44 +777,55 @@ typedef struct surfcache_s
 {
 	struct surfcache_s *next;
 	struct surfcache_s **owner;                     // NULL is an empty chunk of memory
+	int                lightadj[MAXLIGHTMAPS];      // checked for strobe flush
 	int                dlight;
 	int                size;                                // including header
 	unsigned           width;
 	unsigned           height;                      // DEBUG only needed for debug
 	float              mipscale;
 	image_t            *image;
-	image_t            *builtimage;                 // what it was last made with, when and for whom
-	int                frame;
-	cl_entity_t        *entity;
-	unsigned int       batch;                       // the last one that draws from it (r_spanbatch)
 	byte               data[4];                     // width*height elements
 } surfcache_t;
 
 // !!! if this is changed, it must be changed in asm_draw.h too !!!
+typedef struct espan_s
+{
+	int            u, v, count;
+	struct espan_s *pnext;
+} espan_t;
 
 
 // FIXME: compress, make a union if that will help
 // insubmodel is only 1, flags is fewer than 32, spanstate could be a byte
 typedef struct surf_s
 {
+	struct surf_s  *next;                   // active surface stack in r_edge.c
+	struct surf_s  *prev;                   // used in r_edge.c for active surf stack
+	struct espan_s *spans;                  // pointer to linked list of spans to draw
 	int            key;                     // sorting key (BSP order)
-	int            cmd;                     // what its spans are drawn with (R_QueueSpans), or -1
-	int            flags;                   // currentface flags
-	msurface_t     *msurf;
-	cl_entity_t    *entity;
-	float          nearzi;                  // nearest 1/z on surface, for mipmapping
-	qboolean       insubmodel;
-	float          d_ziorigin, d_zistepu, d_zistepv;
+	int            last_u;                  // set during tracing
+	int            spanstate;               // 0 = not in span
+	// 1 = in span
+	// -1 = in inverted span (end before
+	//  start)
+	int         flags;                                      // currentface flags
+	msurface_t  *msurf;
+	cl_entity_t *entity;
+	float       nearzi;                             // nearest 1/z on surface, for mipmapping
+	qboolean    insubmodel;
+	float       d_ziorigin, d_zistepu, d_zistepv;
+
+	int         pad[2];                                     // to 64 bytes
 } surf_t;
 
 // !!! if this is changed, it must be changed in asm_draw.h too !!!
 typedef struct edge_s
 {
-	fixed16_t      u;                       // at its first line, 20 bits of fraction
+	fixed16_t      u;
 	fixed16_t      u_step;
-	struct edge_s  *next;                   // starting on the same line, further right
-	unsigned short surfs[2];                // it ends the first and starts the second
-	short          first, last;             // lines it crosses (-1: none)
+	struct edge_s  *prev, *next;
+	unsigned short surfs[2];
+	struct edge_s  *nextremove;
 	float          nearzi;
 	medge16_t      *owner;
 } edge_t;
@@ -849,9 +843,7 @@ extern float           r_aliasuvscale;  // scale-up factor for screen u and v
 
 extern affinetridesc_t r_affinetridesc;
 
-void D_StartSurfaces( void );
-void D_DrawSurface( surf_t *s );
-void D_EndSurfaces( void );
+void D_DrawSurfaces( void );
 void R_DrawParticle( void );
 void D_ViewChanged( void );
 
@@ -859,6 +851,7 @@ void D_ViewChanged( void );
 
 // callbacks to Quake
 
+extern drawsurf_t r_drawsurf;
 
 void R_DrawSurface( void );
 
@@ -883,59 +876,14 @@ extern fixed16_t   sadjust, tadjust;
 extern fixed16_t   bbextents, bbextentt;
 
 
-
-//
-// r_spans.c
-//
-extern convar_t sw_threads;
-extern unsigned int r_spanbatch;
-// the screen is drawn in strips of 16 lines
-#define STRIP_SHIFT 4
-#define MAX_STRIPS  (( MAXHEIGHT >> STRIP_SHIFT ) + 1 )
-
-// one thing in one strip: a span of a surface, or (count -1) a triangle's share
-typedef struct
-{
-	int   cmd;
-	short u, v, count, strip;
-} spanitem_t;
-
-// a band of the world's spans, from the top. cmd is a number in surfaces[]
-typedef struct
-{
-	spanitem_t *items;
-	int        numitems, maxitems;
-	int        first;                  // line
-	int        strips[MAX_STRIPS + 1]; // where each strip starts
-} scanspans_t;
-
-int R_QueueSpans( span_style_t style, int alpha, int height, pixel_t color );
-void R_QueueItem( int cmd, int u, int v, int count, int strip );
-void R_StartWorld( scanspans_t *const *out, int numbands, int stripseach, int numsurfs );
-void R_SetWorldSurface( int num, int cmd );
-void R_EndWorld( void );
-void R_RunJob( void (*job)( void *arg ), void *arg );
-void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalvert_t *c );
-void R_FlushSpans( void );
-void R_KickSpans( void );
-void R_FinishSpans( unsigned int batch );
-
-// a surface's texture to be lit
-typedef struct
-{
-	msurface_t  *surf;
-	surfcache_t *cache;
-	image_t     *image;
-	int         mip, width, height;
-	qboolean    moved;
-	matrix4x4   matrix;
-} surfjob_t;
-
-surfjob_t *R_QueueSurface( void );
-extern dlight_t r_framedlights[MAX_DLIGHTS];
-void R_BuildSurface( const surfjob_t *job );
-void R_DiscardSpans( void );
-void R_ShutdownSpans( void );
+void D_DrawSpans16( espan_t *pspans );
+void D_DrawZSpans( espan_t *pspans );
+void Turbulent8( espan_t *pspan );
+void NonTurbulent8( espan_t *pspan ); // PGM
+void D_BlendSpans16( espan_t *pspan, int alpha );
+void D_AlphaSpans16( espan_t *pspan );
+void D_AddSpans16( espan_t *pspan );
+void TurbulentZ8( espan_t *pspan, int alpha );
 
 surfcache_t     *D_CacheSurface( msurface_t *surface, int miplevel );
 
@@ -983,6 +931,7 @@ extern int    r_numallocatededges;
 extern edge_t *r_edges, *edge_p, *edge_max;
 
 extern edge_t *newedges[MAXHEIGHT];
+extern edge_t *removeedges[MAXHEIGHT];
 
 extern int    r_viewcluster, r_oldviewcluster;
 
@@ -992,13 +941,12 @@ extern int    r_clipflags;
 
 extern convar_t sw_clearcolor;
 extern convar_t sw_drawflat;
+extern convar_t sw_draworder;
 extern convar_t sw_maxedges;
 extern convar_t sw_mipcap;
 extern convar_t sw_mipscale;
 extern convar_t sw_surfcacheoverride;
 extern convar_t sw_texfilt;
-extern convar_t sw_texbudget;
-extern int      r_newtexels;
 extern convar_t r_traceglow;
 extern convar_t sw_noalphabrushes;
 extern convar_t r_studio_sort_textures;
@@ -1030,6 +978,12 @@ extern int            r_leafkeys[MAX_MAP_LEAFS];
 extern mvertex_t *r_pcurrentvertbase;
 // extern int                      r_maxvalidedgeoffset;
 
+typedef struct
+{
+	finalvert_t *a, *b, *c;
+} aliastriangleparms_t;
+
+extern aliastriangleparms_t aliastriangleparms;
 
 
 extern int   r_aliasblendcolor;
@@ -1037,6 +991,8 @@ extern int   r_aliasblendcolor;
 extern float aliasxscale, aliasyscale, aliasxcenter, aliasycenter;
 extern float s_ziscale;
 
+void R_DrawTriangle( void );
+// void R_DrawTriangle (finalvert_t *index0, finalvert_t *index1, finalvert_t *index2);
 void R_AliasClipTriangle( finalvert_t *index0, finalvert_t *index1, finalvert_t *index2 );
 
 //
@@ -1052,10 +1008,6 @@ void R_DrawBrushModel( cl_entity_t *pent );
 //
 void R_InitCaches( void );
 void R_BlitScreen( void );
-void R_KeepPicture( void );
-void R_FinishPictures( void );
-void R_FreeSmallPicture( image_t *pic );
-extern uint r_smalltexels;
 qboolean R_InitBlit( qboolean gl );
 qboolean R_SetDisplayTransform( ref_screen_rotation_t rotate, int offset_x, int offset_y, float unused1_default_at_1, float unused2_default_at_1 );
 
@@ -1066,9 +1018,7 @@ static inline void R_SurfacePatch( void ) {
 }
 void R_BeginEdgeFrame( void );
 void R_RenderWorld( void );
-void R_ScanWorld( void );
-void R_ScanModel( void );
-void R_ShutdownScan( void );
+void R_ScanEdges( void );
 
 
 //
@@ -1107,57 +1057,60 @@ int CL_FxBlend( cl_entity_t *e );
 
 void R_SetUpWorldTransform( void );
 
-#define PIXEL_A( p ) (( p ) >> 24 )
-#define PIXEL_R( p ) (( p ) >> 16 & 255 )
-#define PIXEL_G( p ) (( p ) >> 8 & 255 )
-#define PIXEL_B( p ) (( p ) & 255 )
-#define PIXEL_OPAQUE 0xFF000000u
+// blending of pixels (565 on a curve: see common/sw_encoding.h)
+#define PIXEL_SPREAD( p ) ((( p ) | (uint)( p ) << 16 ) & 0x07E0F81F ) // green in the high half: room for a multiplication
+#define PIXEL_LIT( p, light ) vid.colormap[(( light ) & 0x1f00 ) << 8 | ( p )]
 
-static inline pixel_t PIXEL_RGB( uint r, uint g, uint b )
-{
-	return PIXEL_OPAQUE | r << 16 | g << 8 | b;
-}
-
-// a pixel in light of some colour: 0..LIGHT_FULL a channel. Keeps alpha
-#define LIGHT_FULL 65536
-static inline pixel_t PIXEL_LIT( pixel_t p, uint r, uint g, uint b )
-{
-	return ( p & PIXEL_OPAQUE )
-		| (( PIXEL_R( p ) * r + 0x8000 ) & 0xFF0000 )
-		| (( PIXEL_G( p ) * g + 0x8000 ) >> 8 & 0xFF00 )
-		| (( PIXEL_B( p ) * b + 0x8000 ) >> 16 );
-}
-
-// alpha: 0..255
+// alpha: 0..7
 static inline pixel_t BLEND_ALPHA( uint alpha, pixel_t src, pixel_t dst )
 {
-	const uint a = alpha + ( alpha >> 7 ), b = 256 - a;
-	const uint rb = (( src & 0xFF00FF ) * a + ( dst & 0xFF00FF ) * b + 0x800080 ) >> 8;
-	const uint g = (( src >> 8 & 255 ) * a + ( dst >> 8 & 255 ) * b + 0x80 ) & 0xFF00;
+	const uint a = ( alpha * 32 + 3 ) / 7;
+	const uint x = (( PIXEL_SPREAD( src ) * a + PIXEL_SPREAD( dst ) * ( 32 - a ) + 0x02008010 ) >> 5 ) & 0x07E0F81F;
 
-	return PIXEL_OPAQUE | ( rb & 0xFF00FF ) | g;
+	return x | x >> 16;
 }
 
-// light on light
+// light on light. The sum is taken on the curve, where a plain one would be too bright
 static inline pixel_t BLEND_ADD( pixel_t src, pixel_t dst )
 {
-	uint rb = ( src & 0xFF00FF ) + ( dst & 0xFF00FF );
-	uint g = ( src & 0xFF00 ) + ( dst & 0xFF00 );
-	const uint over = rb & 0x1000100, gover = g & 0x10000;
+	const uint r1 = src >> 11, g1 = src >> 5 & 63, b1 = src & 31;
+	const uint r2 = dst >> 11, g2 = dst >> 5 & 63, b2 = dst & 31;
+	const uint r = r1 + r2 - ( r1 * r2 >> 6 );
+	const uint g = g1 + g2 - ( g1 * g2 >> 7 );
+	const uint b = b1 + b2 - ( b1 * b2 >> 6 );
 
-	// a channel that overflowed is full
-	rb |= over - ( over >> 8 );
-	g |= gover - ( gover >> 8 );
-	return PIXEL_OPAQUE | ( rb & 0xFF00FF ) | ( g & 0xFF00 );
+	return Q_min( r, 31 ) << 11 | Q_min( g, 63 ) << 5 | Q_min( b, 31 );
 }
 
 static inline pixel_t BLEND_COLOR( pixel_t src, pixel_t color )
 {
-	return ( src & PIXEL_OPAQUE )
-		| (( PIXEL_R( src ) * ( PIXEL_R( color ) + 1 )) << 8 & 0xFF0000 )
-		| (( PIXEL_G( src ) * ( PIXEL_G( color ) + 1 )) & 0xFF00 )
-		| (( PIXEL_B( src ) * ( PIXEL_B( color ) + 1 )) >> 8 );
+	const uint r = (( src >> 11 ) * ( color >> 11 ) * 33 + 512 ) >> 10; // * 33 / 1024: / 31
+	const uint g = (( src >> 5 & 63 ) * ( color >> 5 & 63 ) * 65 + 2048 ) >> 12; // / 63
+	const uint b = (( src & 31 ) * ( color & 31 ) * 33 + 512 ) >> 10;
+
+	return r << 11 | g << 5 | b;
 }
+
+// pictures with an alpha channel: 3 bits of it, then 4-5-4 of colour
+static inline pixel_t PIXEL_PACK_ALPHA( pixel_t p, uint alpha )
+{
+	return alpha << 13 | ( p >> 12 ) << 9 | ( p >> 6 & 31 ) << 4 | ( p >> 1 & 15 );
+}
+
+static inline pixel_t PIXEL_UNPACK_ALPHA( pixel_t p )
+{
+	const uint r = p >> 9 & 15, g = p >> 4 & 31, b = p & 15;
+
+	return ( r << 1 | r >> 3 ) << 11 | ( g << 1 | g >> 4 ) << 5 | ( b << 1 | b >> 3 );
+}
+
+// 0..255 a channel, as shown
+static inline pixel_t PIXEL_RGB( uint r, uint g, uint b )
+{
+	return vid.encode5[r] << 11 | vid.encode6[g] << 5 | vid.encode5[b];
+}
+
+void R_InitColors( void );
 
 #define LM_SAMPLE_SIZE_AUTO( surf ) ( tr.sample_size == -1 ? gEngfuncs.Mod_SampleSizeForFace( surf ) : tr.sample_size )
 

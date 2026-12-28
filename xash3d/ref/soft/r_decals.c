@@ -54,45 +54,8 @@ static float g_DecalClipVerts2[MAX_DECALCLIPVERT][VERTEXSIZE];
 decal_t      gDecalPool[MAX_RENDER_DECALS];
 static int   gDecalCount;
 
-// decals are painted into the surface as it is kept for drawing: paint it again, the next
-// time it is seen (upstream asked for it in the next frame only. A mark made out of
-// sight, or on a surface just out of view, stayed invisible)
-static void R_DecalRepaint( msurface_t *surf )
-{
-	R_FlushSpans(); // (the helpers may be painting it)
-	for( int i = 0; i < MIPLEVELS; i++ )
-	{
-		if( CACHESPOT( surf )[i] )
-			CACHESPOT( surf )[i]->image = NULL;
-	}
-}
-
-// a map begins: no decals at all. When it is the one that was there before (a save from
-// the same map), its surfaces are too, with their lists of decals: upstream only emptied
-// the pool, so those led to whatever its entries were used for next. A decal added to a
-// list it was in already came after itself, and whoever went along it never came back
 void R_ClearDecals( void )
 {
-	for( int i = 1; i <= gp_cl->nummodels; i++ )
-	{
-		model_t *mod = CL_ModelHandle( i );
-
-		// ("*1" and so on are parts of the world, and share its surfaces)
-		if( !mod || mod->type != mod_brush || !mod->surfaces || mod->name[0] == '*' )
-			continue;
-
-		for( int j = 0; j < mod->numsurfaces; j++ )
-		{
-			msurface_t *surf = &mod->surfaces[j];
-
-			if( surf->pdecals )
-			{
-				R_DecalRepaint( surf );
-				surf->pdecals = NULL;
-			}
-		}
-	}
-
 	memset( gDecalPool, 0, sizeof( gDecalPool ));
 	gDecalCount = 0;
 }
@@ -102,7 +65,6 @@ static void R_DecalUnlink( decal_t *pdecal )
 {
 	if( pdecal->psurface )
 	{
-		R_DecalRepaint( pdecal->psurface );
 		if( pdecal->psurface->pdecals == pdecal )
 		{
 			pdecal->psurface->pdecals = pdecal->pnext;
@@ -414,15 +376,7 @@ static float *R_DecalVertsClip( decal_t *pDecal, msurface_t *surf, int texture, 
 	R_SetupDecalVertsForMSurface( pDecal, surf, textureSpaceBasis, g_DecalClipVerts[0] );
 
 	if( !surf->polys )
-	{
-		// there are none in this renderer. The decal overlaps the surface's rectangle
-		// (R_DecalSurface saw to it), and what is outside its edges is never drawn.
-		// (Upstream left the count as it was, which was anything: some decals
-		// disappeared, on some surfaces)
-		if( pVertCount )
-			*pVertCount = 4;
-		return g_DecalClipVerts[0];
-	}
+		return 0;
 	return R_DoDecalSHClip( g_DecalClipVerts[0], pDecal, surf->polys->numverts, pVertCount );
 }
 
@@ -593,7 +547,8 @@ static void R_AddDecalToSurface( decal_t *pdecal, msurface_t *surf, decalinfo_t 
 		surf->pdecals = pdecal;
 	}
 
-	R_DecalRepaint( surf );
+	// force surface cache rebuild
+	surf->dlightframe = tr.framecount + 1;
 
 	// tag surface
 	pdecal->psurface = surf;
@@ -706,7 +661,7 @@ static void R_DecalSurface( msurface_t *surf, decalinfo_t *decalinfo )
 	t -= ( h * 0.5f );
 
 	// Is this rect within the surface? -- tex width & height are unsigned
-	if( s <= -w || t <= -h || s >= surf->extents[0] || t >= surf->extents[1] )
+	if( s <= -w || t <= -h || s > ( surf->extents[0] + w ) || t > ( surf->extents[1] + h ))
 	{
 		return; // nope
 	}
@@ -809,9 +764,6 @@ void GAME_EXPORT R_DecalShoot( int textureIndex, int entityIndex, int modelIndex
 		gEngfuncs.Con_Reportf( S_ERROR "Decals must hit mod_brush!\n" );
 		return;
 	}
-
-	// (the helpers may be painting those there are)
-	R_FlushSpans();
 
 	decalInfo.m_pModel = model;
 	hull_t *hull = &model->hulls[0]; // always use #0 hull

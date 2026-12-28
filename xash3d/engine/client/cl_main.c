@@ -16,12 +16,6 @@ GNU General Public License for more details.
 #include <inttypes.h>
 #include "common.h"
 #include "client.h"
-#if XASH_RPI
-#include "platform/rpi/rpi.h"
-#else // !XASH_RPI
-#define RPi_Enter( x )
-#define RPi_Leave()
-#endif // !XASH_RPI
 #include "net_encode.h"
 #include "cl_tent.h"
 #include "input.h"
@@ -4214,9 +4208,7 @@ void Host_ClientFrame( void )
 	SCR_UpdateScreen ();
 
 	// update audio
-	RPi_Enter( RP_SOUND );
 	SND_UpdateSound ();
-	RPi_Leave();
 
 	// play avi-files
 	SCR_RunCinematic ();

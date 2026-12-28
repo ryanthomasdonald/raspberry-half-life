@@ -23,14 +23,6 @@ if [ "$(git -C "${OUT}/gamecode" rev-parse HEAD 2>/dev/null || true)" != "${SDK_
 	git -C "${OUT}/gamecode" checkout -q FETCH_HEAD
 	git -C "${OUT}/gamecode" submodule update -q --init --depth 1 freevgui
 fi
-# with our patches, as Buildroot applies them
-PATCHES="$(cat "${MK%/*}"/*.patch | sha256sum)"
-if [ "$(cat "${OUT}/gamecode/.rhl-patches" 2>/dev/null || true)" != "${PATCHES}" ]; then
-	git -C "${OUT}/gamecode" checkout -q .
-	cat "${MK%/*}"/*.patch | git -C "${OUT}/gamecode" apply
-	echo "${PATCHES}" > "${OUT}/gamecode/.rhl-patches"
-	rm -f "${OUT}/gamecode/.rhl-built"
-fi
 
 # waf keeps its lock and cache beside the sources: work on a copy, with the
 # hardware layer in place of the link to it

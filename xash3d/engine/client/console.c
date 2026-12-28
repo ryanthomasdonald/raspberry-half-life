@@ -2347,40 +2347,6 @@ static void Con_LastVisibleLine( int rows, int *lastline )
 
 /*
 ================
-Con_DrawLoadingPicture
-
-Without a console its background is the loading picture (Con_VidInit). It is made for 4:3:
-all of it, in the middle, and black around it where the screen has another shape. lines:
-how far it is down, it slides up when the game starts
-================
-*/
-static void Con_DrawLoadingPicture( int lines )
-{
-	const int black = R_GetBuiltinTexture( REF_BLACK_TEXTURE );
-	const int top = lines - refState.height;
-	int       w = refState.width, h = refState.height;
-
-	if( w * 3 > h * 4 )
-		w = h * 4 / 3;
-	else h = w * 3 / 4;
-
-	const int x = ( refState.width - w ) / 2, y = ( refState.height - h ) / 2;
-
-	if( x > 0 )
-	{
-		ref.dllFuncs.R_DrawStretchPic( 0, top, x, refState.height, 0, 0, 1, 1, black );
-		ref.dllFuncs.R_DrawStretchPic( x + w, top, refState.width - x - w, refState.height, 0, 0, 1, 1, black );
-	}
-	if( y > 0 )
-	{
-		ref.dllFuncs.R_DrawStretchPic( 0, top, refState.width, y, 0, 0, 1, 1, black );
-		ref.dllFuncs.R_DrawStretchPic( 0, top + y + h, refState.width, refState.height - y - h, 0, 0, 1, 1, black );
-	}
-	ref.dllFuncs.R_DrawStretchPic( x, top + y, w, h, 0, 0, 1, 1, con.background );
-}
-
-/*
-================
 Con_DrawConsole
 
 Draws the console with the solid background
@@ -2400,14 +2366,9 @@ static void Con_DrawSolidConsole( int lines )
 	// draw the background
 	ref.dllFuncs.GL_SetRenderMode( kRenderNormal );
 	ref.dllFuncs.Color4ub( 255, 255, 255, 255 ); // to prevent grab color from screenfade
-	if( !host.allow_console )
-		Con_DrawLoadingPicture( lines );
-	else
-	{
-		if( refState.width * 3 / 4 < refState.height && lines >= refState.height )
-			ref.dllFuncs.R_DrawStretchPic( 0, lines - refState.height, refState.width, refState.height - refState.width * 3 / 4, 0, 0, 1, 1, R_GetBuiltinTexture( REF_BLACK_TEXTURE ));
-		ref.dllFuncs.R_DrawStretchPic( 0, lines - refState.width * 3 / 4, refState.width, refState.width * 3 / 4, 0, 0, 1, 1, con.background );
-	}
+	if( refState.width * 3 / 4 < refState.height && lines >= refState.height )
+		ref.dllFuncs.R_DrawStretchPic( 0, lines - refState.height, refState.width, refState.height - refState.width * 3 / 4, 0, 0, 1, 1, R_GetBuiltinTexture( REF_BLACK_TEXTURE ));
+	ref.dllFuncs.R_DrawStretchPic( 0, lines - refState.width * 3 / 4, refState.width, refState.width * 3 / 4, 0, 0, 1, 1, con.background );
 
 	if( !con.curFont || !con.curFont->valid || con.curFont->charHeight <= 0 || !host.allow_console )
 		return; // nothing to draw

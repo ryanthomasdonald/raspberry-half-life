@@ -15,12 +15,6 @@ GNU General Public License for more details.
 
 #include "common.h"
 #include "client.h"
-#if XASH_RPI
-#include "platform/rpi/rpi.h"
-#else // !XASH_RPI
-#define RPi_Enter( x )
-#define RPi_Leave()
-#endif // !XASH_RPI
 #include "vgui_draw.h"
 #include "qfont.h"
 #include "input.h"
@@ -693,9 +687,7 @@ void SCR_UpdateScreen( void )
 		break;
 	case ca_active:
 		Con_RunConsole ();
-		RPi_Enter( RP_VIEW );
 		V_RenderView();
-		RPi_Leave();
 		break;
 	case ca_cinematic:
 		SCR_DrawCinematic();
@@ -709,11 +701,7 @@ void SCR_UpdateScreen( void )
 	// (assuming levelshots are off) and drawing 2d on top of nothing or cleared screen
 	// is ugly, specifically with Adreno and ImgTec GPUs
 	if( screen_redraw || !cls.changelevel || !cls.changedemo )
-	{
-		RPi_Enter( RP_HUD );
 		V_PostRender();
-		RPi_Leave();
-	}
 }
 
 /*

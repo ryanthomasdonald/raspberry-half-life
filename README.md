@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-A single-purpose firmware image that turns a **Raspberry Pi 4 or 5** into a
+A single-purpose firmware image that turns a **Raspberry Pi 4** into a
 Half-Life machine. There is no desktop, no package manager and no
 general-purpose OS: the Pi boots a minimal [Buildroot](https://buildroot.org)
 Linux system whose only job is to run Half-Life fullscreen, **software
@@ -19,18 +19,15 @@ hardware layer (`src/platform`) and its Buildroot foundations with its
 siblings, [Raspberry DOOM](https://github.com/ryanthomasdonald/raspberry-doom)
 and [Raspberry Quake](https://github.com/ryanthomasdonald/raspberry-quake).
 
-> **Status: it runs on a Raspberry Pi 4**, at 960x600 in full colour and a steady 60
-> FPS in the chapters tried so far, the resonance cascade included; what is left are
-> single slow frames, when it saves and loads. On a PC build of the same code every
-> campaign map loads and renders, and saves (including ones made by Half-Life on a
-> PC) load. The campaign is still to be played through on a Pi. The **Pi 5** has its
-> own image, which runs too.
+> **Status: first Pi 4 image, not yet run on a Pi.** Tested on a PC build of
+> the same code: every campaign map loads and renders, saves (including ones
+> made by Half-Life on a PC) load, sound and input work. Speed on the Pi 4
+> is the open question.
 
 ## Quick start
 
-You need a Raspberry Pi 4 or 5, a microSD card (4 GB or more), an HDMI monitor, a
-USB keyboard and mouse, headphones or speakers for the 3.5 mm jack
-(the Pi 5 has none: a monitor with speakers, or a USB sound card), and
+You need a Raspberry Pi 4, a microSD card (4 GB or more), an HDMI monitor, a
+USB keyboard and mouse, headphones or speakers for the 3.5 mm jack, and
 **your own Half-Life** (the 25th Anniversary edition from Steam is what this
 is tested with).
 
@@ -59,9 +56,9 @@ modes**, and the picture is scaled to the screen, as large as fits.
 
 | Resolution | Shape | |
 |---|---|---|
-| 320x240 ... 1280x960 | 4:3 | 800x600 is an exact 2x on 1920x1200, and the default on other screens |
-| 640x360, 960x540, 1280x720 | 16:9 | **960x540** is the default on 1920x1080: an exact 2x, filling it |
-| 640x400, 960x600, 1280x800 | 16:10 | **960x600** is the default on 1920x1200: an exact 2x, filling it |
+| 320x240 ... 1280x960 | 4:3 | **800x600** is the default: an exact 2x on 1920x1200 |
+| 640x360, 960x540, 1280x720 | 16:9 | 960x540 is an exact 2x on 1920x1080, filling it |
+| 640x400, 960x600, 1280x800 | 16:10 | 960x600 is an exact 2x on 1920x1200, filling it |
 
 ## Settings: `rhl.env`
 
@@ -69,8 +66,8 @@ modes**, and the picture is scaled to the screen, as large as fits.
 explained in the file. The main ones: `RHL_ARGS` (extra engine arguments),
 `RHL_FIT`, `RHL_BUFFERED` (smoother in busy scenes, for one more frame of
 delay), `RHL_STATS` (`off`, `simple`, `verbose`), `RHL_AUDIO_CARD`
-(`Headphones`, `hdmi`, `usb`, `auto`), `RHL_ROTATE`, `RHL_MODE`,
-`RHL_VSYNC`, `RHL_MOUSE_POLL_MS` and `RHL_MOUSE_SMOOTH`.
+(`Headphones`, `hdmi`, `usb`, `auto`), `RHL_ROTATE`, `RHL_MODE` and
+`RHL_VSYNC`.
 
 ## Building the SD card image
 
@@ -87,11 +84,10 @@ The first build downloads Buildroot, a prebuilt cross toolchain, the
 Raspberry Pi kernel (its whole history: about 6 GB) and the game code, then
 builds everything; later builds are incremental
 (`scripts/build.sh rhl-engine-rebuild all` after changing the engine). The
-result is `output-pi4/images/sdcard.img`; with `RHL_BOARD=pi5` in front, the
-Pi 5's, in `output-pi5`.
+result is `output-pi4/images/sdcard.img`.
 
 This is a **development image**: it has a root login (password `freeman`) on
-the serial console (GPIO 14/15, on the Pi 5 its UART connector; 115200 baud), over SSH (Ethernet, DHCP) and
+the serial console (GPIO 14/15, 115200 baud), over SSH (Ethernet, DHCP) and
 on the screen after the game quits. The log is `/tmp/rhl.log`.
 `RHL_RELEASE=1 scripts/build.sh` builds a release image with none of that.
 

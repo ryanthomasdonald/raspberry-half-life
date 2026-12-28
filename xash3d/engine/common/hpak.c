@@ -279,14 +279,6 @@ void HPAK_AddLump( qboolean bUseQueue, const char *name, resource_t *pResource, 
 		return;
 	}
 
-	// nothing to add? (find out before writing a copy of it all: this is so at every
-	// level change)
-	if( HPAK_GetDataPointer( name, pResource, NULL, NULL ))
-	{
-		FS_Close( file_src );
-		return;
-	}
-
 	Q_strncpy( dstname, srcname, sizeof( dstname ));
 	COM_ReplaceExtension( dstname, ".hp2", sizeof( dstname ));
 

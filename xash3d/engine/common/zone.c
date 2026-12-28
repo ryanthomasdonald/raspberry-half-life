@@ -17,9 +17,6 @@ GNU General Public License for more details.
 */
 
 #include "common.h"
-#if XASH_RPI
-#include <malloc.h>
-#endif // XASH_RPI
 
 #define MEMHEADER_SENTINEL_BIG   0xA1BAU
 #define MEMHEADER_SENTINEL_SMALL 0xAD1EU
@@ -277,15 +274,7 @@ void *_Mem_Alloc( poolhandle_t poolptr, size_t size, qboolean clear, const char 
 	else
 	{
 		size_t blocksize = sizeof( memheader_t ) + size + sizeof( byte );
-#if XASH_RPI
-		// the system gives large blocks out as zeroes, page by page as they are used:
-		// each savegame asks for 12 MB, and uses a tenth
-		const qboolean zeroed = clear && blocksize >= 1024 * 1024;
-		memheader_t *mem = zeroed ? calloc( 1, blocksize ) : Q_malloc( blocksize );
-#else // !XASH_RPI
-		const qboolean zeroed = false;
 		memheader_t *mem = Q_malloc( blocksize );
-#endif // !XASH_RPI
 
 		if( mem == NULL )
 		{
@@ -297,7 +286,7 @@ void *_Mem_Alloc( poolhandle_t poolptr, size_t size, qboolean clear, const char 
 		Mem_PoolAdd( pool, size, blocksize );
 		Mem_PoolLinkAllocBig( pool, mem );
 
-		if( clear && !zeroed )
+		if( clear )
 			memset((byte *)mem + sizeof( memheader_t ), 0, size );
 
 		return (byte *)mem + sizeof( memheader_t );
@@ -729,11 +718,6 @@ Memory_Init
 */
 void Memory_Init( void )
 {
-#if XASH_RPI
-	// large blocks straight from the system, always: they come zeroed (see _Mem_Alloc)
-	mallopt( M_MMAP_THRESHOLD, 1024 * 1024 );
-	mallopt( M_TRIM_THRESHOLD, 64 * 1024 * 1024 );
-#endif // XASH_RPI
 	if( poolchain )
 		Q_free( poolchain );
 

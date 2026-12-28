@@ -53,8 +53,6 @@ int rst_simple_lines(const char **lines);
 /* The verbose panel (premultiplied 0xAARRGGBB, w x h screen pixels), or
  * NULL before the first second has been measured. */
 const uint32_t *rst_panel(int *w, int *h);
-/* How many times it has been drawn (so whether it changed). */
-unsigned rst_panel_serial(void);
 
 /* ---- building blocks, exposed for the tests ---- */
 

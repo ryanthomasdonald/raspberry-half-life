@@ -24,12 +24,6 @@ GNU General Public License for more details.
 
 #include <errno.h>
 #include "common.h"
-#if XASH_RPI
-#include "platform/rpi/rpi.h"
-#else // !XASH_RPI
-#define RPi_Enter( x )
-#define RPi_Leave()
-#endif // !XASH_RPI
 #include "library.h"
 #include "platform/platform.h"
 
@@ -48,18 +42,6 @@ fs_globals_t *FI;
 
 static pfnCreateInterface_t fs_pfnCreateInterface;
 static HINSTANCE fs_hInstance;
-
-#if XASH_RPI
-// how many writes to the card failed (cardguard.c)
-int FS_FailedWrites( void )
-{
-	static const int *failed;
-
-	if( !failed && fs_hInstance )
-		failed = COM_GetProcAddress( fs_hInstance, "cg_failed" );
-	return failed ? *(const volatile int *)failed : 0;
-}
-#endif
 
 search_t *FS_Search( const char *pattern, int caseinsensitive, int search_flags )
 {
@@ -278,9 +260,6 @@ static qboolean FS_LoadProgs( void )
 		return false;
 	}
 
-#if XASH_RPI
-	RPi_TimeFiles( &g_fsapi );
-#endif // XASH_RPI
 	Con_DPrintf( "%s: filesystem_stdio successfully loaded\n", __func__ );
 	return true;
 }

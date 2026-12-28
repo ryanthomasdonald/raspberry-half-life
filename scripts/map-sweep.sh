@@ -20,7 +20,7 @@ one() {
 	RHL_TEST_COMMANDS="20:cl_yawspeed 90;21:+left;$((FRAMES / 2)):+lookdown" \
 	RHL_FAKE_PANEL="${RHL_FAKE_PANEL:-800x600}" RHL_SCALE_BANDS=1 RHL_AUDIO=0 RHL_STATS=off \
 	RHL_FAKE_FRAME="${FRAMES}" RHL_FAKE_OUT="${OUT}/${m}.ppm" \
-		timeout "${LIMIT:-60}" "${ROOT}/scripts/pc-run.sh" "${GAME}" -nosound -nowriteconfig +sw_threads 4 +skill 2 +map "${m}" \
+		timeout "${LIMIT:-60}" "${ROOT}/scripts/pc-run.sh" "${GAME}" -nosound -nowriteconfig +skill 2 +map "${m}" \
 		> "${OUT}/${m}.log" 2>&1
 	st=$?
 	if [ $st -eq 0 ] && [ -s "${OUT}/${m}.ppm" ]; then echo "ok   ${m}"; else echo "FAIL ${m} (status ${st})"; fi

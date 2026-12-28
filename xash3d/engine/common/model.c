@@ -13,12 +13,6 @@ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
 GNU General Public License for more details.
 */
 #include "common.h"
-#if XASH_RPI
-#include "platform/rpi/rpi.h"
-#else // !XASH_RPI
-#define RPi_Enter( x )
-#define RPi_Leave()
-#endif // !XASH_RPI
 #include "mod_local.h"
 #include "sprite.h"
 #include "xash3d_mathlib.h"
@@ -302,7 +296,7 @@ Mod_LoadModel
 Loads a model into the cache
 ==================
 */
-static model_t *Mod_DoLoadModel( model_t *mod, qboolean crash )
+static model_t *Mod_LoadModel( model_t *mod, qboolean crash )
 {
 	char		tempname[MAX_QPATH];
 	fs_offset_t		length = 0;
@@ -436,14 +430,6 @@ static model_t *Mod_DoLoadModel( model_t *mod, qboolean crash )
 	Mem_Free( buf );
 
 	return mod;
-}
-
-static model_t *Mod_LoadModel( model_t *mod, qboolean crash )
-{
-	RPi_Enter( RP_MODELS );
-	model_t *loaded = Mod_DoLoadModel( mod, crash );
-	RPi_Leave();
-	return loaded;
 }
 
 /*
