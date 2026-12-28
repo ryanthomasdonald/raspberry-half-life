@@ -5,8 +5,6 @@
   </picture>
 </p>
 
-# Raspberry Half-Life
-
 A single-purpose firmware image that turns a **Raspberry Pi 4 or 5** into a
 Half-Life machine. There is no desktop, no package manager and no
 general-purpose OS: the Pi boots a minimal [Buildroot](https://buildroot.org)
