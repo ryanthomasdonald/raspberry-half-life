@@ -49,6 +49,16 @@ bandwidth. Not tried: asking for the texels of the lines to come early (`prfm`).
 isn't free: update 18 was slower as a whole (1.3% of the frames too slow, 0.9% before), and
 update 19 has none of it, only the winners.
 
+Update 20 leaves out the black ends of lightning and glows (`R_TrimRow`): 24 to 29% of
+their pixels when arriving on Xen, for the same picture. And it asks the Pi all the rest
+at once, instead of one idea for each update: `scripts/measure.txt` (in the `engine`
+folder on the card with `RHL_MEASURE=1 scripts/engine-update.sh`) loads two maps at the
+first start, and `r_measure` draws the walls of six views in 16 ways, on all cores
+(`ref/soft/r_measure.h`): without texture, picture or depth, on fewer cores, and with the
+next lines' texels asked for early. The table, with the processor's counters and what the
+memory itself can do, is in `slow-frames.txt`. What the counters said so far: every 64
+bytes from memory cost about 160 cycles, one whole way there and back.
+
 A trap: copies of `build-arm` keep the path of the original, and never rebuild. Give
 `scripts/arm-run.sh` a new `RHL_ARM_BUILD` instead.
 
@@ -177,6 +187,7 @@ Then: Opposing Force and Blue Shift.
   froze (`R_ClearDecals`: walls kept their lists of marks, whose entries were reused).
 * Pictures drawn in normal mode kept their transparent parts, which OpenGL doesn't: the
   loading screen had holes where it is black.
+* `FS_Printf` of a text longer than its buffer used its arguments twice, and crashed.
 * The loading picture is made for 4:3, was drawn as wide as the screen, and hung from its
   lower edge: on wide screens Gordon had no head (`Con_DrawLoadingPicture`).
 * The quit signal (SIGTERM) could land on a helper thread, which then hung quitting.

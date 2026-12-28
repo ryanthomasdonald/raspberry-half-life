@@ -10,6 +10,10 @@ disable_overscan=1
 disable_splash=1
 boot_delay=0
 
+# 1.8 GHz instead of 1.5 on the boards made for it (Rev 1.4 and later, the Pi 400): the
+# default of Raspberry Pi OS. Older ones ignore it.
+arm_boost=1
+
 # Analogue audio on the 3.5 mm jack (ALSA card "Headphones").
 # Keep this ABOVE every dtoverlay= line: a dtparam after a dtoverlay
 # applies to that overlay. (vc4-kms-v3d has its own "audio" parameter, so

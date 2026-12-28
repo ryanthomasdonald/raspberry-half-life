@@ -83,6 +83,7 @@ static struct
 	double   written;
 	FILE     *csv;
 	double   *ref_drawing; // libref_soft's own account
+	char     *measured;    // see RPi_MeasureScript
 	double   last_drawing;
 } sl;
 
@@ -350,8 +351,18 @@ static void SL_Write( void )
 		if( line->more )
 			FS_Printf( f, "%-22s         ... and %u more like it, the slowest %.1f\n", "", line->more, line->worst * 1e3 );
 	}
+	if( sl.measured )
+		FS_Printf( f, "\n%s", sl.measured );
 	PR_Write( f );
 	FS_Close( f );
+}
+
+void RPi_Measured( const char *table )
+{
+	if( sl.measured )
+		Mem_Free( sl.measured );
+	sl.measured = copystring( table );
+	sl.unsaved = true;
 }
 
 static void SL_FrameDone( double now )
@@ -384,7 +395,7 @@ static void SL_FrameDone( double now )
 		fprintf( sl.csv, ",%d,%s\n", sl.loads, sl.slowest_name );
 	}
 
-	if( !playing || !clgame.mapname[0] )
+	if( !playing || !clgame.mapname[0] || rpi_measuring )
 	{
 		PR_FrameDone( false, 0 );
 		return;
@@ -522,7 +533,7 @@ void RPi_SlowShutdown( void )
 {
 	sl.ref_drawing = NULL;
 	PR_Stop();
-	if( sl.on == 1 && sl.nummaps )
+	if( sl.on == 1 && ( sl.nummaps || sl.measured ))
 		SL_Write();
 	if( sl.csv )
 		fclose( sl.csv );

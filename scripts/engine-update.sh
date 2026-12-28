@@ -22,6 +22,8 @@ cp "${TARGET}"/usr/lib/rhl/* "${OUT}/"
 cp "${TARGET}/usr/bin/rhl-launch" "${OUT}/"
 cut -d' ' -f1 "${TARGET}/etc/rhl-version" > "${OUT}/version.txt"
 echo "${RHL_BOARD:-pi4}" > "${OUT}/board.txt"
+# With questions for the Pi: at its first start it answers them, in slow-frames.txt
+[ -z "${RHL_MEASURE:-}" ] || cp "${ROOT}/scripts/measure.txt" "${OUT}/"
 echo "${OUT}: $(cat "${OUT}/version.txt")"
 
 {

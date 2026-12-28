@@ -514,7 +514,11 @@ int FS_VPrintf( file_t *file, const char *format, va_list ap )
 	while( 1 )
 	{
 		tempbuff = (char *)Mem_Malloc( fs_mempool, buff_size );
-		len = Q_vsnprintf( tempbuff, buff_size, format, ap );
+		va_list again; // (it may take more than one try)
+
+		va_copy( again, ap );
+		len = Q_vsnprintf( tempbuff, buff_size, format, again );
+		va_end( again );
 
 		if( len >= 0 && len < buff_size )
 			break;

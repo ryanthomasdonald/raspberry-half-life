@@ -65,6 +65,7 @@ typedef struct
 typedef struct
 {
 	const pixel_t *skin;
+	const short (*lit)[2];            // where its rows aren't black, or NULL (R_LitRows)
 	int  width, height;
 	int  u[3], v[3];                  // corners, from the top
 	int  s, t, light, zi;             // at u0, v0
@@ -406,8 +407,6 @@ static void R_SolidSpan( const spancmd_t *c, const spanitem_t *span )
 	R_SolidEnd( c, pdest, count, st, stdivz, zi );
 }
 
-#undef SPAN_PAIR
-#undef SPAN_PLACES
 #else
 static void R_SolidSpan( const spancmd_t *c, const spanitem_t *span )
 {
@@ -928,6 +927,76 @@ static inline void R_NextLine( triside_t *side )
 	}
 }
 
+/*
+==============
+R_TrimRow
+
+A row of an additive triangle, all of it on the texture: without the black at both ends.
+Returns how many pixels to skip at the start, count is what is left (0: it is all black)
+==============
+*/
+static int R_TrimRow( const tricmd_t *c, int s, int t, int t2, int *count )
+{
+	const int step = c->sstepx;
+	int row = Q_min( t, t2 ) >> 16, last = Q_max( t, t2 ) >> 16;
+	int from, to; // texels
+
+	if( last - row < 16 )
+	{
+		for( from = c->width, to = -1; row <= last; row++ )
+		{
+			if( c->lit[row][0] > c->lit[row][1] )
+				continue;
+			from = Q_min( from, c->lit[row][0] );
+			to = Q_max( to, c->lit[row][1] );
+		}
+	}
+	else
+	{
+		from = c->lit[c->height][0];
+		to = c->lit[c->height][1];
+	}
+
+	if( from > to )
+	{
+		*count = 0;
+		return 0;
+	}
+
+	const int low = from << 16, high = ( to << 16 ) | 0xFFFF; // where s has to be
+	int start = 0, end = *count - 1;
+
+	if( step == 0 && ( s < low || s > high ))
+		end = -1;
+	else if( step > 0 )
+	{
+		if( s < low )
+			start = ( low - s + step - 1 ) / step;
+		if( high < s )
+			end = -1;
+		else end = Q_min( end, ( high - s ) / step );
+	}
+	else if( step < 0 )
+	{
+		if( s > high )
+			start = ( s - high - step - 1 ) / -step;
+		if( s < low )
+			end = -1;
+		else end = Q_min( end, ( s - low ) / -step );
+	}
+	if( start > end )
+	{
+		*count = 0;
+		return 0;
+	}
+
+	// (at least four: shorter ones are drawn otherwise)
+	end = Q_min( *count - 1, Q_max( end, start + 3 ));
+	start = Q_min( start, end - 3 );
+	*count = end - start + 1;
+	return start;
+}
+
 static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricmd_t *c, int first, int last, qboolean apart, const triangle_style_t style )
 {
 	const uint tintr = c->tint[0], tintg = c->tint[1], tintb = c->tint[2];
@@ -966,7 +1035,7 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 			right = swap;
 		}
 
-		const int count = right - left;
+		int count = right - left;
 
 		if( count <= 0 )
 			continue;
@@ -983,6 +1052,19 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 		// it is straight between them: only look at the ends
 		const qboolean inside = (uint)s < (uint)smax && (uint)s2 < (uint)smax && (uint)t < (uint)tmax && (uint)t2 < (uint)tmax
 			&& (uint)light <= LIGHT_FULL && (uint)light2 <= LIGHT_FULL;
+
+		if(( style == TRI_ADDITIVE || style == TRI_GLOW ) && inside && c->lit && count >= 16 )
+		{
+			const int skip = R_TrimRow( c, s, t, t2, &count );
+
+			if( count <= 0 )
+				continue;
+			left += skip;
+			s += skip * (uint)c->sstepx;
+			t += skip * (uint)c->tstepx;
+			light += skip * (uint)c->lstepx;
+			zi += skip * (uint)c->zstepx;
+		}
 
 		pixel_t *pdest = d_viewbuffer + v * r_screenwidth + left;
 		short   *pz = d_pzbuffer + v * d_zwidth + left;
@@ -1417,6 +1499,13 @@ static void R_StartSpans( void )
 		R_AttachWorld( sq );
 }
 
+#include "r_measure.h"
+
+void R_InitSpans( void )
+{
+	gEngfuncs.Cmd_AddCommand( "r_measure", R_Measure_f, "draw the walls of the next frame in many ways, and time them" );
+}
+
 // help with it until it is done
 static void R_EndSpans( void )
 {
@@ -1425,6 +1514,7 @@ static void R_EndSpans( void )
 
 	R_DrawStrips( running );
 	R_WaitHelpers();
+	R_Measure( running );
 
 	R_EmptyQueue( running );
 	running = NULL;
@@ -1682,6 +1772,7 @@ void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalver
 	t->zi = p[0]->zi;
 
 	t->skin = r_affinetridesc.pskin;
+	t->lit = r_affinetridesc.lit;
 	t->width = r_affinetridesc.skinwidth;
 	t->height = r_affinetridesc.skinheight;
 	t->style = r_tristyle;
