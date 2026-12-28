@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo-light.svg" alt="Raspberry Half-Life" width="640">
+  </picture>
+</p>
+
 # Raspberry Half-Life
 
 A single-purpose firmware image that turns a **Raspberry Pi 4 or 5** into a
@@ -123,3 +130,7 @@ follows it. The game code fetched at build time is covered by Valve's
 Half-Life 1 SDK licence instead, which allows sharing it for free only.
 Half-Life and its data are Valve's: bring your own copy. This project isn't
 affiliated with or endorsed by Valve.
+
+The logo (`docs/logo-*.svg`) is not under the GPL: its letters are taken from,
+or drawn to match, Valve's Half-Life 2: Deathmatch font. Half-Life and the
+lambda symbol are trademarks of Valve.
