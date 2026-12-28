@@ -31,11 +31,13 @@ card, and puts the table in slow-frames.txt (RPi_Measure*, vid_rpi.c)
 
 enum
 {
-	WAY_NOTEXTURE = 1,  // only the first row of each: from the cache
-	WAY_NOPICTURE = 2,  // into one line, over and over: to the cache
-	WAY_NODEPTH   = 4,
-	WAY_ORDINARY  = 8,  // the picture in ordinary memory, not the display's
-	WAY_L2        = 16, // what is asked for early: only to the second cache
+	WAY_NOPICTURE = 1,  // into one line, over and over: to the cache
+	WAY_NODEPTH   = 2,
+	WAY_BYLINE    = 4,  // into that line, and then all of it to the picture
+	WAY_DEPTHLINE = 8,  // the same for the depth
+	WAY_PASSING   = 16, // stnp: "don't keep it in the cache"
+	WAY_CLAIM     = 32, // dc zva: "don't fetch it, I write all of it"
+	WAY_DEPTHLAST = 64, // of a strip, after its picture
 };
 
 typedef struct
@@ -43,27 +45,27 @@ typedef struct
 	const char *name;
 	int        cores;
 	uint       flags;
-	int        lines, along; // the texels this many lines further down and pixels further along are asked for early
 } way_t;
 
 static const way_t ways[] =
 {
 	{ "as it is", 4 },
 	{ "on 3 cores", 3 },
-	{ "on 2 cores", 2 },
-	{ "on 1 core", 1 },
-	{ "without texture", 4, WAY_NOTEXTURE },
-	{ "without picture", 4, WAY_NOPICTURE },
 	{ "without depth", 4, WAY_NODEPTH },
-	{ "without all three", 4, WAY_NOTEXTURE|WAY_NOPICTURE|WAY_NODEPTH },
-	{ "ordinary memory", 4, WAY_ORDINARY },
-	{ "1 line early", 4, 0, 1 },
-	{ "2 lines early", 4, 0, 2 },
-	{ "4 lines early", 4, 0, 4 },
-	{ "1 line early, L2", 4, WAY_L2, 1 },
-	{ "32 pixels early", 4, 0, 0, 32 },
-	{ "64 pixels early", 4, 0, 0, 64 },
-	{ "1 line, 32 pixels", 4, 0, 1, 32 },
+	{ "no depth or picture", 4, WAY_NODEPTH|WAY_NOPICTURE },
+	{ "depth last", 4, WAY_DEPTHLAST },
+	{ "passing", 4, WAY_PASSING },
+	{ "claimed", 4, WAY_CLAIM },
+	{ "line", 4, WAY_BYLINE },
+	{ "line, passing", 4, WAY_BYLINE|WAY_PASSING },
+	{ "line, claimed", 4, WAY_BYLINE|WAY_CLAIM },
+	{ "both lines", 4, WAY_BYLINE|WAY_DEPTHLINE },
+	{ "both, passing", 4, WAY_BYLINE|WAY_DEPTHLINE|WAY_PASSING },
+	{ "both, claimed", 4, WAY_BYLINE|WAY_DEPTHLINE|WAY_CLAIM },
+	{ "no depth, passing", 4, WAY_NODEPTH|WAY_PASSING },
+	{ "no depth, claimed", 4, WAY_NODEPTH|WAY_CLAIM },
+	{ "no depth, line", 4, WAY_NODEPTH|WAY_BYLINE },
+	{ "no depth, line, pass", 4, WAY_NODEPTH|WAY_BYLINE|WAY_PASSING },
 };
 
 enum { COUNT_CYCLES, COUNT_INSTRUCTIONS, COUNT_L1, COUNT_L2, COUNT_OUT, COUNT_TLB, COUNT_BUS, NUM_COUNTS };
@@ -84,7 +86,6 @@ static struct
 	// the job
 	const spanqueue_t *q;
 	const way_t       *way;
-	pixel_t           *picture;
 	uint64_t          *memory;
 	int               job;
 	_Atomic int       next, joined;
@@ -138,27 +139,53 @@ static void R_ReadCounts( uint64_t counts[NUM_COUNTS] )
 }
 
 #ifdef __ARM_NEON
-static inline __attribute__(( always_inline )) void R_AskFor( const pixel_t *p, const qboolean l2 )
+static qboolean R_CanClaim( void )
 {
-#ifdef __aarch64__
-	if( l2 )
-		__asm__ volatile( "prfm pldl2keep, %a0" : : "p"( p ));
-	else __asm__ volatile( "prfm pldl1keep, %a0" : : "p"( p ));
-#endif
+	static int size;
+
+	if( !size )
+	{
+		uint64_t id;
+
+		__asm__( "mrs %0, dczid_el0" : "=r"( id ));
+		size = ( id & 0x1F ) == 4 ? 64 : -1;
+	}
+	return size == 64;
 }
 
-// R_SolidSpan's loop, that asks for texels near1 and near2 away from each. across: the eight are in several rows
-static inline __attribute__(( always_inline )) void R_WayLoop( const spancmd_t *c, int count, pixel_t *pdest, const uint16x4_t width,
-	int32x2_t st, float32x2_t stdivz, float zi, const pixel_t *near1, const pixel_t *near2, const int nears, const qboolean across, const qboolean l2 )
+static inline __attribute__(( always_inline )) void R_Pass32( void *to, uint8x16_t a, uint8x16_t b )
+{
+	__asm__ volatile( "stnp %q1, %q2, [%0]" : : "r"( to ), "w"( a ), "w"( b ) : "memory" );
+}
+
+// R_SolidSpan, that writes otherwise
+static inline __attribute__(( always_inline )) void R_WayLoop( const spancmd_t *c, const spanitem_t *span, pixel_t *pdest, const qboolean passing, const qboolean claim )
 {
 	static const int32x4_t iota = { 0, 1, 2, 3 };
-	const pixel_t     *texture = c->texture;
+	const pixel_t     *texture = c->texture, *end = pdest + span->count;
+	const uint16x4_t  width = vdup_n_u16( c->width );
 	const int32x2_t   adjust = { c->sadjust, c->tadjust }, most = { c->smax, c->tmax }, least = vdup_n_s32( 8 );
 	const float32x2_t step = { c->sdivzstepu, c->tdivzstepu }, step8 = vmul_n_f32( step, 8 );
-	const float       zi8 = c->zistepu * 8;
+	const float       zi8 = c->zistepu * 8, du = (float)span->u, dv = (float)span->v;
+	int               count = span->count;
+
+	float32x2_t stdivz = { c->sdivzorigin + dv * c->sdivzstepv + du * c->sdivzstepu,
+		c->tdivzorigin + dv * c->tdivzstepv + du * c->tdivzstepu };
+	float       zi = c->ziorigin + dv * c->zistepv + du * c->zistepu;
+
+	int32x2_t st = vadd_s32( vcvt_s32_f32( vmul_n_f32( stdivz, (float)0x10000 / zi )), adjust );
+	st = vmax_s32( vmin_s32( st, most ), vdup_n_s32( 0 ));
 
 	for( ; count > 8; count -= 8, pdest += 8 )
 	{
+		if( claim )
+		{
+			const uintptr_t line = ((uintptr_t)pdest + 63 ) & ~(uintptr_t)63;
+
+			if( line < (uintptr_t)( pdest + 8 ) && line + 64 <= (uintptr_t)end )
+				__asm__ volatile( "dc zva, %0" : : "r"( line ) : "memory" );
+		}
+
 		stdivz = vadd_f32( stdivz, step8 );
 		zi += zi8;
 
@@ -172,21 +199,19 @@ static inline __attribute__(( always_inline )) void R_WayLoop( const spancmd_t *
 		const uint64_t x0 = vgetq_lane_u64( lo, 0 ), x1 = vgetq_lane_u64( lo, 1 );
 		const uint64_t x2 = vgetq_lane_u64( hi, 0 ), x3 = vgetq_lane_u64( hi, 1 );
 
-#define ASK( near ) \
-		R_AskFor( near + (uint32_t)x0, l2 ); \
-		if( across ) \
-		{ \
-			R_AskFor( near + ( x0 >> 32 ), l2 ); \
-			R_AskFor( near + (uint32_t)x1, l2 ); \
-			R_AskFor( near + ( x1 >> 32 ), l2 ); \
-			R_AskFor( near + (uint32_t)x2, l2 ); \
-			R_AskFor( near + ( x2 >> 32 ), l2 ); \
-			R_AskFor( near + (uint32_t)x3, l2 ); \
-			R_AskFor( near + ( x3 >> 32 ), l2 ); \
+		if( passing )
+		{
+			uint32x4_t a = vdupq_n_u32( texture[(uint32_t)x0] ), b = vdupq_n_u32( texture[(uint32_t)x2] );
+
+			a = vld1q_lane_u32( &texture[x0 >> 32], a, 1 );
+			b = vld1q_lane_u32( &texture[x2 >> 32], b, 1 );
+			a = vld1q_lane_u32( &texture[(uint32_t)x1], a, 2 );
+			b = vld1q_lane_u32( &texture[(uint32_t)x3], b, 2 );
+			a = vld1q_lane_u32( &texture[x1 >> 32], a, 3 );
+			b = vld1q_lane_u32( &texture[x3 >> 32], b, 3 );
+			R_Pass32( pdest, vreinterpretq_u8_u32( a ), vreinterpretq_u8_u32( b ));
+			continue;
 		}
-		if( nears >= 1 ) { ASK( near1 ) }
-		if( nears >= 2 ) { ASK( near2 ) }
-#undef ASK
 
 		const pixel_t p0 = texture[(uint32_t)x0], p1 = texture[x0 >> 32], p2 = texture[(uint32_t)x1], p3 = texture[x1 >> 32];
 		const pixel_t p4 = texture[(uint32_t)x2], p5 = texture[x2 >> 32], p6 = texture[(uint32_t)x3], p7 = texture[x3 >> 32];
@@ -196,70 +221,87 @@ static inline __attribute__(( always_inline )) void R_WayLoop( const spancmd_t *
 	R_SolidEnd( c, pdest, count, st, stdivz, zi );
 }
 
-static inline int32x2_t R_PlaceAt( const spancmd_t *c, float u, float v )
+static void R_WaySpan( uint flags, const spancmd_t *c, const spanitem_t *span, pixel_t *pdest )
 {
-	const float zi = c->ziorigin + v * c->zistepv + u * c->zistepu;
-	const float32x2_t stdivz = { c->sdivzorigin + v * c->sdivzstepv + u * c->sdivzstepu, c->tdivzorigin + v * c->tdivzstepv + u * c->tdivzstepu };
-	const int32x2_t adjust = { c->sadjust, c->tadjust }, most = { c->smax, c->tmax };
-
-	return vmax_s32( vmin_s32( vadd_s32( vcvt_s32_f32( vmul_n_f32( stdivz, (float)0x10000 / zi )), adjust ), most ), vdup_n_s32( 0 ));
+	if( flags & WAY_BYLINE )
+		R_WayLoop( c, span, pdest, false, false );
+	else if( flags & WAY_PASSING )
+		R_WayLoop( c, span, pdest, true, false );
+	else if( flags & WAY_CLAIM && R_CanClaim( ))
+		R_WayLoop( c, span, pdest, false, true );
+	else R_WayLoop( c, span, pdest, false, false );
 }
 
-// from one place in the texture to another, whole texels, rather too far than not far enough
-static inline intptr_t R_TexelsAway( const spancmd_t *c, int32x2_t from, int32x2_t to )
+// from the cache to where it belongs, 64 bytes at a time
+static void R_WayCopy( uint flags, void *to, const void *from, int bytes )
 {
-	const int s = vget_lane_s32( to, 0 ) - vget_lane_s32( from, 0 ), t = vget_lane_s32( to, 1 ) - vget_lane_s32( from, 1 );
-	const int rows = t >= 0 ? ( t + 0xFFFF ) >> 16 : -(( -t + 0xFFFF ) >> 16 ), columns = s >= 0 ? ( s + 0xFFFF ) >> 16 : -(( -s + 0xFFFF ) >> 16 );
+	byte *d = to;
+	const byte *s = from;
+	const int first = Q_min( bytes, (int)( -(uintptr_t)d & 63 ));
 
-	return (intptr_t)rows * c->width + columns;
-}
-
-static void R_WaySpan( const way_t *way, const spancmd_t *c, const spanitem_t *span, pixel_t *pdest )
-{
-	const float du = (float)span->u, dv = (float)span->v;
-	const uint16x4_t width = vdup_n_u16( way->flags & WAY_NOTEXTURE ? 0 : c->width );
-	const float32x2_t stdivz = { c->sdivzorigin + dv * c->sdivzstepv + du * c->sdivzstepu, c->tdivzorigin + dv * c->tdivzstepv + du * c->tdivzstepu };
-	const float zi = c->ziorigin + dv * c->zistepv + du * c->zistepu;
-	const int32x2_t st = R_PlaceAt( c, du, dv );
-	const pixel_t *near[2] = { c->texture, c->texture };
-	int nears = 0;
-
-	if( span->count <= 8 || ( !way->lines && !way->along ))
+	memcpy( d, s, first );
+	d += first; s += first; bytes -= first;
+	for( ; bytes >= 64; bytes -= 64, d += 64, s += 64 )
 	{
-		R_WayLoop( c, span->count, pdest, width, st, stdivz, zi, NULL, NULL, 0, false, false );
-		return;
-	}
-	if( way->lines )
-		near[nears++] = (const pixel_t *)( (uintptr_t)c->texture + R_TexelsAway( c, st, R_PlaceAt( c, du, dv + way->lines )) * (intptr_t)sizeof( pixel_t ));
-	if( way->along && span->count > way->along )
-		near[nears++] = (const pixel_t *)( (uintptr_t)c->texture + R_TexelsAway( c, st, R_PlaceAt( c, du + way->along, dv )) * (intptr_t)sizeof( pixel_t ));
+		const uint8x16_t a = vld1q_u8( s ), b = vld1q_u8( s + 16 ), e = vld1q_u8( s + 32 ), f = vld1q_u8( s + 48 );
 
-	const int32x2_t next = R_PlaceAt( c, du + 8, dv );
-	const qboolean across = abs( vget_lane_s32( next, 1 ) - vget_lane_s32( st, 1 )) >= 0x10000;
-
-#define LOOP( n, a, l ) R_WayLoop( c, span->count, pdest, width, st, stdivz, zi, near[0], near[1], n, a, l )
-	if( nears == 0 )
-		LOOP( 0, false, false );
-	else if( nears == 2 )
-	{
-		if( across ) LOOP( 2, true, false );
-		else LOOP( 2, false, false );
+		if( flags & WAY_PASSING )
+		{
+			R_Pass32( d, a, b );
+			R_Pass32( d + 32, e, f );
+			continue;
+		}
+		if( flags & WAY_CLAIM && R_CanClaim( ))
+			__asm__ volatile( "dc zva, %0" : : "r"( d ) : "memory" );
+		__asm__ volatile( "stp %q1, %q2, [%0]\n\tstp %q3, %q4, [%0, #32]" : : "r"( d ), "w"( a ), "w"( b ), "w"( e ), "w"( f ) : "memory" );
 	}
-	else if( way->flags & WAY_L2 )
-	{
-		if( across ) LOOP( 1, true, true );
-		else LOOP( 1, false, true );
-	}
-	else if( across ) LOOP( 1, true, false );
-	else LOOP( 1, false, false );
-#undef LOOP
+	memcpy( d, s, bytes );
 }
 #else
-static void R_WaySpan( const way_t *way, const spancmd_t *c, const spanitem_t *span, pixel_t *pdest )
+static void R_WaySpan( uint flags, const spancmd_t *c, const spanitem_t *span, pixel_t *pdest )
 {
-	R_SolidSpan( c, span ); // (a PC: only to try the rest of this)
+	const spanitem_t *s = span;
+	pixel_t *const was = d_viewbuffer;
+
+	R_SolidSpan( c, s ); // (a PC: only to try the rest of this)
+	if( pdest != was + r_screenwidth * s->v + s->u )
+		memcpy( pdest, was + r_screenwidth * s->v + s->u, s->count * sizeof( pixel_t ));
+}
+
+static void R_WayCopy( uint flags, void *to, const void *from, int bytes )
+{
+	memcpy( to, from, bytes );
 }
 #endif
+
+// spans of a line that touch each other: r up to end
+static void R_WayRun( const spanqueue_t *q, uint flags, const spanitem_t *r, const spanitem_t *end )
+{
+	static __thread pixel_t line[2048] __attribute__(( aligned( 64 )));
+	static __thread short   depths[2048] __attribute__(( aligned( 64 )));
+	const int u = r->u, v = r->v, count = end[-1].u + end[-1].count - u;
+	pixel_t   *pdest = d_viewbuffer + r_screenwidth * v;
+	short     *pz = d_pzbuffer + d_zwidth * v;
+
+	for( const spanitem_t *s = r; s < end; s++ )
+	{
+		const spancmd_t *c = &q->cmds[q->worldcmds[s->cmd]];
+
+		if( flags & WAY_DEPTHLINE )
+		{
+			const float zi = c->ziorigin + (float)v * c->zistepv + (float)s->u * c->zistepu;
+
+			R_DepthRow( depths + s->u, zi, c->zistepu, 0, s->count );
+		}
+		else if( !( flags & ( WAY_NODEPTH|WAY_DEPTHLAST )))
+			R_SpanDepth( c, s );
+		R_WaySpan( flags, c, s, ( flags & ( WAY_BYLINE|WAY_NOPICTURE ) ? line : pdest ) + s->u );
+	}
+	if( flags & WAY_BYLINE )
+		R_WayCopy( flags, pdest + u, line + u, count * sizeof( pixel_t ));
+	if( flags & WAY_DEPTHLINE )
+		R_WayCopy( flags, pz + u, depths + u, count * sizeof( short ));
+}
 
 static void R_WayStrips( void *arg )
 {
@@ -267,7 +309,6 @@ static void R_WayStrips( void *arg )
 	const way_t *way = ms.way;
 	const int numstrips = ( vid.height + ( 1 << STRIP_SHIFT ) - 1 ) >> STRIP_SHIFT;
 	uint64_t before[NUM_COUNTS], after[NUM_COUNTS];
-	static __thread pixel_t line[4096] __attribute__(( aligned( 64 )));
 	int strip;
 
 	if( atomic_fetch_add( &ms.joined, 1 ) >= way->cores )
@@ -284,26 +325,36 @@ static void R_WayStrips( void *arg )
 			continue;
 
 		const scanspans_t *w = q->world[n];
+		const spanitem_t *first = &w->items[w->strips[strip]], *end = &w->items[w->strips[strip + 1]], *next;
 
-		for( const spanitem_t *r = &w->items[w->strips[strip]], *end = &w->items[w->strips[strip + 1]]; r < end; r++ )
+		for( const spanitem_t *r = first; r < end; r = next )
 		{
 			const int cmd = q->worldcmds[r->cmd];
 
+			next = r + 1;
 			if( cmd < 0 )
 				continue;
-
-			const spancmd_t *c = &q->cmds[cmd];
-
-			if( c->style == SPAN_SKY )
-				R_DrawSkySpan( q, r );
-			else if( c->style != SPAN_SOLID )
-				R_DrawSurfaceSpan( c, r );
-			else
+			if( q->cmds[cmd].style != SPAN_SOLID )
 			{
-				if( !( way->flags & WAY_NODEPTH ))
-					R_SpanDepth( c, r );
-				R_WaySpan( way, c, r, way->flags & WAY_NOPICTURE ? line + r->u : ms.picture + r_screenwidth * r->v + r->u );
+				if( q->cmds[cmd].style == SPAN_SKY )
+				{
+					R_SkyDepth( r, 0, r->count );
+					R_DrawSkySpan( q, r );
+				}
+				else R_DrawSurfaceSpan( &q->cmds[cmd], r, true );
+				continue;
 			}
+			while( next < end && next->v == r->v && next->u == next[-1].u + next[-1].count
+				&& q->worldcmds[next->cmd] >= 0 && q->cmds[q->worldcmds[next->cmd]].style == SPAN_SOLID )
+				next++;
+			R_WayRun( q, way->flags, r, next );
+		}
+		for( const spanitem_t *r = first; r < end && way->flags & WAY_DEPTHLAST; r++ )
+		{
+			const int cmd = q->worldcmds[r->cmd];
+
+			if( cmd >= 0 && q->cmds[cmd].style == SPAN_SOLID )
+				R_SpanDepth( &q->cmds[cmd], r );
 		}
 	}
 
@@ -322,7 +373,7 @@ static uint64_t R_PictureSum( void )
 	for( int v = 0; v < vid.height; v++ )
 	{
 		for( int u = 0; u < vid.width; u++ )
-			sum = ( sum ^ ( d_viewbuffer[v * r_screenwidth + u] & 0xFFFFFF )) * 1099511628211ull;
+			sum = ( sum ^ ( d_viewbuffer[v * r_screenwidth + u] & 0xFFFFFF ) ^ (uint64_t)(word)d_pzbuffer[v * d_zwidth + u] << 32 ) * 1099511628211ull;
 	}
 	return sum;
 }
@@ -432,12 +483,12 @@ static void R_MeasuredTable( void )
 		pixels / places / 1e6, 100.0 * ms.solid / pixels );
 	if( ms.wrong )
 		SAY( "%d WRONG PICTURES\n", ms.wrong );
-	SAY( "%-19s %6s %6s %6s %6s %6s | of 1000 pixels: %5s %5s %5s %5s %5s\n", "", "ms", "best", "ns", "cycles", "instr", "L1", "L2", "out", "tlb", "bus" );
+	SAY( "%-20s %6s %6s %6s %6s %6s | of 1000 pixels: %5s %5s %5s %5s %5s\n", "", "ms", "best", "ns", "cycles", "instr", "L1", "L2", "out", "tlb", "bus" );
 	for( int i = 0; i < ARRAYSIZE( ways ); i++ )
 	{
 		const double *n = ms.counts[i], k = 1000.0 / pixels;
 
-		SAY( "%-19s %6.2f %6.2f %6.2f %6.1f %6.1f |                 %5.0f %5.0f %5.0f %5.1f %5.0f\n", ways[i].name, ms.ms[i] / places, ms.best[i] / places,
+		SAY( "%-20s %6.2f %6.2f %6.2f %6.1f %6.1f |                 %5.0f %5.0f %5.0f %5.1f %5.0f\n", ways[i].name, ms.ms[i] / places, ms.best[i] / places,
 			ms.busy[i] / pixels, n[COUNT_CYCLES] / pixels, n[COUNT_INSTRUCTIONS] / pixels, n[COUNT_L1] * k, n[COUNT_L2] * k, n[COUNT_OUT] * k, n[COUNT_TLB] * k, n[COUNT_BUS] * k );
 	}
 
@@ -475,15 +526,12 @@ static void R_MeasuredTable( void )
 static void R_Measure( spanqueue_t *q )
 {
 	double sums[ARRAYSIZE( ways )] = { 0 }, best[ARRAYSIZE( ways )];
-	pixel_t *ordinary;
 	uint64_t right = 0;
 
 	if( !ms.wanted || !q->numworld )
 		return;
 	ms.wanted = false;
 
-	ordinary = Mem_Malloc( r_temppool, r_screenwidth * vid.height * sizeof( pixel_t ));
-	memset( ordinary, 1, r_screenwidth * vid.height * sizeof( pixel_t ));
 	ms.q = q;
 	for( int i = 0; i < q->numworld; i++ )
 	{
@@ -504,8 +552,14 @@ static void R_Measure( spanqueue_t *q )
 			atomic_store( &ms.spent, 0 );
 			for( int j = 0; j < NUM_COUNTS; j++ )
 				atomic_store( &ms.count[j], 0 );
-			ms.picture = ways[i].flags & WAY_ORDINARY ? ordinary : d_viewbuffer;
-
+			if( round < 0 ) // (each has to write all of it)
+			{
+				for( int v = 0; v < vid.height; v++ )
+				{
+					memset( d_viewbuffer + v * r_screenwidth, 0x55, vid.width * sizeof( pixel_t ));
+					memset( d_pzbuffer + v * d_zwidth, 0x55, vid.width * sizeof( short ));
+				}
+			}
 			const double t = R_RunWay( &ways[i] );
 
 			if( round < 0 )
@@ -513,7 +567,7 @@ static void R_Measure( spanqueue_t *q )
 				// the ways meant to be used have to give the same picture
 				if( i == 0 )
 					right = R_PictureSum();
-				else if( !( ways[i].flags & ~WAY_L2 ))
+				else if( !( ways[i].flags & ( WAY_NOPICTURE|WAY_NODEPTH )))
 					ms.wrong += R_PictureSum() != right;
 				continue;
 			}
@@ -530,10 +584,10 @@ static void R_Measure( spanqueue_t *q )
 		ms.best[i] += best[i] * 1e3;
 	}
 	ms.places++;
-	Mem_Free( ordinary );
 	R_MeasuredTable();
 
 	// and the frame as it should be
+	memset( world.known, 0, sizeof( world.known ));
 	atomic_store( &q->next, 0 );
 	R_WakeHelpers( R_DrawStrips, q );
 	R_DrawStrips( q );

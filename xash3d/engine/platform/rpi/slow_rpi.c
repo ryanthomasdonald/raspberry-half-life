@@ -84,6 +84,10 @@ static struct
 	FILE     *csv;
 	double   *ref_drawing; // libref_soft's own account
 	char     *measured;    // see RPi_MeasureScript
+
+	// the renderer's r_depthway: tried both ways, for some frames each
+	int      *ref_way;
+	struct { uint frames, slow; double total, drawing; } ways[2];
 	double   last_drawing;
 } sl;
 
@@ -351,6 +355,13 @@ static void SL_Write( void )
 		if( line->more )
 			FS_Printf( f, "%-22s         ... and %u more like it, the slowest %.1f\n", "", line->more, line->worst * 1e3 );
 	}
+	if( sl.ways[0].frames && sl.ways[1].frames )
+	{
+		for( int i = 0; i < 2; i++ )
+			FS_Printf( f, "%s%s: %.2f ms a frame, view and drawing %.2f (%u frames, %u too slow)\n", i ? "" : "\n",
+				i ? "Depth where it is asked for" : "Depth everywhere           ", sl.ways[i].total / sl.ways[i].frames * 1e3,
+				sl.ways[i].drawing / sl.ways[i].frames * 1e3, sl.ways[i].frames, sl.ways[i].slow );
+	}
 	if( sl.measured )
 		FS_Printf( f, "\n%s", sl.measured );
 	PR_Write( f );
@@ -374,7 +385,11 @@ static void SL_FrameDone( double now )
 
 	// the drawing on all cores is timed by the renderer
 	if( !sl.ref_drawing && ref.hInstance )
+	{
 		sl.ref_drawing = COM_GetProcAddress( ref.hInstance, "r_drawing_seconds" );
+		if( !sl.csv && !getenv( "RHL_DEPTH_WAY" ))
+			sl.ref_way = COM_GetProcAddress( ref.hInstance, "r_depthway" );
+	}
 	if( sl.ref_drawing )
 	{
 		const double drawing = *sl.ref_drawing - sl.last_drawing;
@@ -420,6 +435,16 @@ static void SL_FrameDone( double now )
 		memset( m, 0, sizeof( *m ));
 		Q_strncpy( m->map, label, sizeof( m->map ));
 	}
+	if( sl.ref_way && sl.spent[RP_VIEW] > 0.0001 && !sl.loads && work < 0.05 )
+	{
+		const int way = *sl.ref_way != 0;
+
+		sl.ways[way].frames++;
+		sl.ways[way].slow += work * 1e3 > SLOW_MS;
+		sl.ways[way].total += work;
+		sl.ways[way].drawing += sl.spent[RP_DRAWING] + sl.spent[RP_VIEW];
+	}
+
 	m->frames++;
 	m->total += work;
 	m->worst = Q_max( m->worst, work );
@@ -526,12 +551,15 @@ void RPi_SlowFrameStart( void )
 	sl.slowest = 0.0;
 	sl.slowest_name[0] = 0;
 	sl.depth = 0; // (an error may have left some)
+	if( sl.ref_way )
+		*sl.ref_way = host.framecount >> 3 & 1;
 	sl.started = sl.since = SL_Now();
 }
 
 void RPi_SlowShutdown( void )
 {
 	sl.ref_drawing = NULL;
+	sl.ref_way = NULL;
 	PR_Stop();
 	if( sl.on == 1 && ( sl.nummaps || sl.measured ))
 		SL_Write();

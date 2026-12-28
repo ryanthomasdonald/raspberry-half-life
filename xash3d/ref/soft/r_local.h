@@ -921,6 +921,7 @@ void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalver
 void R_FlushSpans( void );
 void R_KickSpans( void );
 void R_InitSpans( void );
+void R_NoWorldDepth( void );
 void R_FinishSpans( unsigned int batch );
 
 // a surface's texture to be lit

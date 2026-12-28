@@ -44,8 +44,7 @@ went into looking up the light on pieces of debris. Update 16 looks that up ever
 
 By the processor's counters a pixel of wall takes 21 cycles for 10 instructions, and moves
 10 bytes from and to memory. The third of these moved 9, not half as much as hoped: the
-A72 doesn't fetch what is written over in a row anyway. So it waits, but not for more
-bandwidth. Not tried: asking for the texels of the lines to come early (`prfm`). Counting
+A72 doesn't fetch most of what is written over in a row anyway. Counting
 isn't free: update 18 was slower as a whole (1.3% of the frames too slow, 0.9% before), and
 update 19 has none of it, only the winners.
 
@@ -56,8 +55,20 @@ folder on the card with `RHL_MEASURE=1 scripts/engine-update.sh`) loads two maps
 first start, and `r_measure` draws the walls of six views in 16 ways, on all cores
 (`ref/soft/r_measure.h`): without texture, picture or depth, on fewer cores, and with the
 next lines' texels asked for early. The table, with the processor's counters and what the
-memory itself can do, is in `slow-frames.txt`. What the counters said so far: every 64
-bytes from memory cost about 160 cycles, one whole way there and back.
+memory itself can do, is in `slow-frames.txt`.
+
+What it said (a Pi 4, walls of 0.58 million pixels, ms): on 1, 2, 3 and 4 cores 4.18, 2.66,
+2.29 and 2.26. **The memory is full with three cores.** (Four of them write 3 GB/s at best;
+that is what walls are held up by, though the third row of the table above was read
+otherwise at first.) Without texture 2.09, without depth 1.69, without the picture 1.33:
+what costs is writing. Asking for texels early (`prfm`): 2.34 to 2.49, dropped. And 40% of
+the picture's memory is fetched before it is written over.
+
+Update 21 therefore works out the world's depth only where something is drawn in front of
+it, in blocks of 32 pixels (`R_WorldDepth`): 60 to 99% less in the cascade. Not yet proven
+on a Pi: until then it takes turns with the old way, 8 frames each, and `slow-frames.txt`
+has whole frames of both. `r_measure` now has 17 ways of writing: past the cache (`stnp`),
+claimed first (`dc zva`), a line at a time.
 
 A trap: copies of `build-arm` keep the path of the original, and never rebuild. Give
 `scripts/arm-run.sh` a new `RHL_ARM_BUILD` instead.
@@ -187,6 +198,7 @@ Then: Opposing Force and Blue Shift.
   froze (`R_ClearDecals`: walls kept their lists of marks, whose entries were reused).
 * Pictures drawn in normal mode kept their transparent parts, which OpenGL doesn't: the
   loading screen had holes where it is black.
+* The resolution was only saved on a proper quit: pull the plug, and it was lost.
 * `FS_Printf` of a text longer than its buffer used its arguments twice, and crashed.
 * The loading picture is made for 4:3, was drawn as wide as the screen, and hung from its
   lower edge: on wide screens Gordon had no head (`Con_DrawLoadingPicture`).

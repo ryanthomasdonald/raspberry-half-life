@@ -59,6 +59,7 @@ static struct
 	uint32_t *own;
 	int      vsync;
 	int      shown; // frames so far
+	int saved_w, saved_h; // the mode in video.cfg
 	int      failed; // writes to the card, as the panel says
 	int      mouse_hz; // so too
 	vidmode_t *modes[ARRAYSIZE( vidmodes )]; // those that fit on this screen
@@ -215,6 +216,12 @@ rserr_t R_ChangeDisplaySettings( int width, int height, window_mode_t window_mod
 	VID_SetDisplayTransform( &render_w, &render_h ); // the scaler rotates (RHL_ROTATE), not the renderer
 	refState.window_mode = WINDOW_MODE_FULLSCREEN;
 	R_SaveVideoMode( width, height, render_w, render_h, false );
+
+	// (now: a Pi is unplugged more often than it is shut down)
+	if( vid_rpi.up && vid_rpi.shown && ( width != vid_rpi.saved_w || height != vid_rpi.saved_h ))
+		Host_WriteVideoConfig();
+	vid_rpi.saved_w = width;
+	vid_rpi.saved_h = height;
 
 	return rserr_ok;
 }
