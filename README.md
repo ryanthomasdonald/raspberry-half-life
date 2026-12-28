@@ -1,9 +1,9 @@
-<p align="center">
+<h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
-    <img src="docs/logo-light.svg" alt="Raspberry Half-Life" width="640">
+    <img src="docs/logo-light.svg" alt="Raspberry Half-Life" width="100%">
   </picture>
-</p>
+</h1>
 
 A single-purpose firmware image that turns a **Raspberry Pi 4 or 5** into a
 Half-Life machine. There is no desktop, no package manager and no
