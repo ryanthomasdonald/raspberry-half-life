@@ -72,7 +72,13 @@ is writing. So update 22 draws a line of the world into the cache and stores it 
 (`R_StoreLine`), and works out the world's depth only where something is drawn in front of
 it, in blocks of 32 pixels (`R_WorldDepth`): 60 to 99% less in the cascade. The second of
 these is proven in play, 8 frames each way in turn: 9.16 ms a frame instead of 9.53, and 13
-of 3483 frames too slow instead of 27 of 3497. The first only in the self-test so far.
+of 3483 frames too slow instead of 27 of 3497.
+
+**Both together, on a Pi 4 at 1280x800** (update 22, 2026-12-29): `c1a0e` averages 7.8 ms
+and `c1a0c` 8.5, where update 21 had 9.0 and 9.8, and 10 of 6035 frames are too slow (43 of
+6345). None of them in the lightning. What is left: six frames of arriving on Xen, 19.3 ms
+at most; the first shot, whose marks are read from the card then (8 ms); the first look at
+some pictures; and the level change itself.
 
 A trap: copies of `build-arm` keep the path of the original, and never rebuild. Give
 `scripts/arm-run.sh` a new `RHL_ARM_BUILD` instead.
