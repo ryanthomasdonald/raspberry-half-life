@@ -42,6 +42,51 @@ image_t *R_GetTexture( unsigned int texnum )
 
 /*
 =================
+R_LitRows
+
+Lightning and glows are black around their light, up to a third of the picture, and black
+adds nothing: the first and the last texel of each row that do, and after the rows those
+of all of them. (None: 1, 0)
+=================
+*/
+static const short (*R_LitRows( image_t *image ))[2]
+{
+	const int width = image->width, height = image->height;
+
+	if( image->lit || !image->pixels[0] )
+		return image->lit;
+
+	image->lit = Mem_Malloc( r_temppool, ( height + 1 ) * sizeof( image->lit[0] ));
+
+	int allfirst = width, alllast = -1;
+
+	for( int t = 0; t < height; t++ )
+	{
+		const pixel_t *row = image->pixels[0] + t * width;
+		int first = 0, last = width - 1;
+
+		while( first <= last && ( !PIXEL_A( row[first] ) || !( row[first] & 0xFFFFFF )))
+			first++;
+		while( last > first && ( !PIXEL_A( row[last] ) || !( row[last] & 0xFFFFFF )))
+			last--;
+		if( first > last )
+		{
+			image->lit[t][0] = 1;
+			image->lit[t][1] = 0;
+			continue;
+		}
+		image->lit[t][0] = first;
+		image->lit[t][1] = last;
+		allfirst = Q_min( allfirst, first );
+		alllast = Q_max( alllast, last );
+	}
+	image->lit[height][0] = alllast < 0 ? 1 : allfirst;
+	image->lit[height][1] = alllast < 0 ? 0 : alllast;
+	return image->lit;
+}
+
+/*
+=================
 GL_Bind
 =================
 */
@@ -84,6 +129,7 @@ void GAME_EXPORT GL_Bind( int tmu, unsigned int texnum )
 		r_affinetridesc.pskin = image->pixels[0];
 		r_tristyle = TRI_BLENDED;
 	}
+	r_affinetridesc.lit = r_tristyle == TRI_ADDITIVE || r_tristyle == TRI_GLOW ? R_LitRows( image ) : NULL;
 
 	r_affinetridesc.skinwidth = image->width;
 	r_affinetridesc.skinheight = image->height;
@@ -466,6 +512,8 @@ static void GL_DeleteTexture( image_t *tex )
 			Mem_Free( tex->pixels[i] );
 	if( tex->alpha_pixels )
 		Mem_Free( tex->alpha_pixels );
+	if( tex->lit )
+		Mem_Free( tex->lit );
 	R_FreeSmallPicture( tex );
 
 	memset( tex, 0, sizeof( *tex ));

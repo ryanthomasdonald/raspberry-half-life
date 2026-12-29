@@ -44,10 +44,41 @@ went into looking up the light on pieces of debris. Update 16 looks that up ever
 
 By the processor's counters a pixel of wall takes 21 cycles for 10 instructions, and moves
 10 bytes from and to memory. The third of these moved 9, not half as much as hoped: the
-A72 doesn't fetch what is written over in a row anyway. So it waits, but not for more
-bandwidth. Not tried: asking for the texels of the lines to come early (`prfm`). Counting
+A72 doesn't fetch most of what is written over in a row anyway. Counting
 isn't free: update 18 was slower as a whole (1.3% of the frames too slow, 0.9% before), and
 update 19 has none of it, only the winners.
+
+Update 20 leaves out the black ends of lightning and glows (`R_TrimRow`): 24 to 29% of
+their pixels when arriving on Xen, for the same picture.
+
+Then the Pi was asked everything at once, instead of one idea for each update: updates 20
+and 21 (commits 6ff8b21 and abe1852) had a self-test, `ref/soft/r_measure.h`, that loaded
+two maps at the first start and drew the walls of six views in 16 and 17 ways, with the
+processor's counters. Take it from there if there are questions again. The answers, ms:
+
+| 0.58 million pixels of wall | | 1.02 million pixels of wall | |
+|---|---|---|---|
+| as it was, on 1, 2 cores | 4.18, 2.66 | as it was, on 3, 4 cores | 4.22, 3.87 |
+| on 3, 4 cores | 2.29, 2.26 | without depth | 3.30 |
+| without texture | 2.09 | depth after the picture | 3.93 |
+| without depth | 1.69 | picture written past the cache (`stnp`) | 3.79 |
+| without the picture | 1.33 | claimed first (`dc zva`) | 3.86 |
+| texels asked for early (`prfm`, 7 ways) | 2.34 to 2.49 | a line in the cache, then stored whole | 3.36 |
+| | | the same without depth | 2.62 |
+| | | **the same, stored past the cache** | **2.42** |
+
+**The memory is full with three cores** (four of them write 3 GB/s at best), and what costs
+is writing. So update 22 draws a line of the world into the cache and stores it whole
+(`R_StoreLine`), and works out the world's depth only where something is drawn in front of
+it, in blocks of 32 pixels (`R_WorldDepth`): 60 to 99% less in the cascade. The second of
+these is proven in play, 8 frames each way in turn: 9.16 ms a frame instead of 9.53, and 13
+of 3483 frames too slow instead of 27 of 3497.
+
+**Both together, on a Pi 4 at 1280x800** (update 22, 2026-12-29): `c1a0e` averages 7.8 ms
+and `c1a0c` 8.5, where update 21 had 9.0 and 9.8, and 10 of 6035 frames are too slow (43 of
+6345). None of them in the lightning. What is left: six frames of arriving on Xen, 19.3 ms
+at most; the first shot, whose marks are read from the card then (8 ms); the first look at
+some pictures; and the level change itself.
 
 A trap: copies of `build-arm` keep the path of the original, and never rebuild. Give
 `scripts/arm-run.sh` a new `RHL_ARM_BUILD` instead.
@@ -177,6 +208,8 @@ Then: Opposing Force and Blue Shift.
   froze (`R_ClearDecals`: walls kept their lists of marks, whose entries were reused).
 * Pictures drawn in normal mode kept their transparent parts, which OpenGL doesn't: the
   loading screen had holes where it is black.
+* The resolution was only saved on a proper quit: pull the plug, and it was lost.
+* `FS_Printf` of a text longer than its buffer used its arguments twice, and crashed.
 * The loading picture is made for 4:3, was drawn as wide as the screen, and hung from its
   lower edge: on wide screens Gordon had no head (`Con_DrawLoadingPicture`).
 * The quit signal (SIGTERM) could land on a helper thread, which then hung quitting.

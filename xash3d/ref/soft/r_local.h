@@ -308,6 +308,7 @@ typedef struct image_s
 
 	pixel_t        *pixels[4];                              // mip levels
 	pixel_t        *alpha_pixels;                           // mip levels
+	short          (*lit)[2];                               // see R_LitRows
 
 	smallpic_t     small[SMALL_PICTURES];                   // see R_SmallPicture
 
@@ -743,6 +744,7 @@ typedef struct
 typedef struct
 {
 	void        *pskin;
+	const short (*lit)[2];  // additive: R_LitRows
 	int         pskindesc;
 	int         skinwidth;
 	int         skinheight;
@@ -918,6 +920,7 @@ void R_RunJob( void (*job)( void *arg ), void *arg );
 void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalvert_t *c );
 void R_FlushSpans( void );
 void R_KickSpans( void );
+void R_NoWorldDepth( void );
 void R_FinishSpans( unsigned int batch );
 
 // a surface's texture to be lit
