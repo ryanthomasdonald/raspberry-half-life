@@ -39,12 +39,18 @@ static vidmode_t vidmodes[] =
 	{ "800 x 600", 800, 600 }, // an exact 2x on 1920x1200
 	{ "1024 x 768", 1024, 768 },
 	{ "1280 x 960", 1280, 960 },
+	{ "1440 x 1080", 1440, 1080 },
+	{ "1600 x 1200", 1600, 1200 },
 	{ "640 x 360 (wide)", 640, 360 },
 	{ "640 x 400 (wide)", 640, 400 },
 	{ "960 x 540 (wide)", 960, 540 }, // an exact 2x on 1920x1080
 	{ "960 x 600 (wide)", 960, 600 }, // an exact 2x on 1920x1200, all of it
 	{ "1280 x 720 (wide)", 1280, 720 },
 	{ "1280 x 800 (wide)", 1280, 800 },
+	{ "1600 x 900 (wide)", 1600, 900 },
+	{ "1600 x 1000 (wide)", 1600, 1000 },
+	{ "1920 x 1080 (wide)", 1920, 1080 },
+	{ "1920 x 1200 (wide)", 1920, 1200 },
 };
 
 #define DEFAULT_WIDTH  800
@@ -106,6 +112,18 @@ static qboolean VID_Fits( int w, int h )
 	return w >= VID_MIN_WIDTH && h >= VID_MIN_HEIGHT && w <= vid_rpi.info.log_w && h <= vid_rpi.info.log_h && w <= 1920 && h <= 1200;
 }
 
+// 16:9 or 16:10, and the screen is the other one: the same width in the screen's
+// shape. Of these two only the screen's are in the list, and a size saved on another screen
+// (1920x1200, now on 1920x1080) becomes this one's
+static int VID_OwnHeight( int w, int h )
+{
+	const int sw = vid_rpi.info.log_w, sh = vid_rpi.info.log_h;
+
+	if(( w * 9 == h * 16 && sw * 10 == sh * 16 ) || ( w * 10 == h * 16 && sw * 9 == sh * 16 ))
+		return w * sh / sw;
+	return h;
+}
+
 qboolean R_Init_Video( ref_graphic_apis_t type )
 {
 	rv_config cfg;
@@ -136,7 +154,8 @@ qboolean R_Init_Video( ref_graphic_apis_t type )
 		vid_rpi.num_modes = 0;
 		for( int i = 0; i < ARRAYSIZE( vidmodes ); i++ )
 		{
-			if( VID_Fits( vidmodes[i].width, vidmodes[i].height ))
+			if( VID_Fits( vidmodes[i].width, vidmodes[i].height )
+				&& VID_OwnHeight( vidmodes[i].width, vidmodes[i].height ) == vidmodes[i].height )
 				vid_rpi.modes[vid_rpi.num_modes++] = &vidmodes[i];
 		}
 
@@ -190,6 +209,7 @@ qboolean VID_SetMode( void )
 {
 	int w = window_width.value, h = window_height.value;
 
+	h = VID_OwnHeight( w, h );
 	if( !VID_Fits( w, h ))
 		VID_FirstMode( &w, &h );
 
@@ -215,6 +235,11 @@ rserr_t R_ChangeDisplaySettings( int width, int height, window_mode_t window_mod
 	VID_SetDisplayTransform( &render_w, &render_h ); // the scaler rotates (RHL_ROTATE), not the renderer
 	refState.window_mode = WINDOW_MODE_FULLSCREEN;
 	R_SaveVideoMode( width, height, render_w, render_h, false );
+	for( int i = 0; i < vid_rpi.num_modes; i++ ) // (what the menu's list points at)
+	{
+		if( vid_rpi.modes[i]->width == width && vid_rpi.modes[i]->height == height )
+			Cvar_SetValue( "vid_mode", i );
+	}
 
 	// (now: a Pi is unplugged more often than it is shut down)
 	if( vid_rpi.up && vid_rpi.shown && ( width != vid_rpi.saved_w || height != vid_rpi.saved_h ))
