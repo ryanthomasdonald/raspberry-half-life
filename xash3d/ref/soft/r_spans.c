@@ -175,6 +175,10 @@ static struct
 	qboolean        quit;
 } pool = { .lock = PTHREAD_MUTEX_INITIALIZER, .go = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER };
 
+// Glass or a grating may be in the very plane of a wall, which is then worked out twice, and
+// not to the last bit the same. It is in front of the wall
+#define SAME_PLANE 1
+
 /*
 ==============
 R_SpanStyle
@@ -184,13 +188,11 @@ others': R_WorldDepth). The perspective is right every 8 pixels, and straight be
 them
 ==============
 */
-static inline __attribute__(( always_inline )) void R_SpanPixel( pixel_t *pdest, short *pz, int izi, pixel_t texel, const span_style_t style, uint alpha )
+static inline __attribute__(( always_inline )) void R_SpanPixel( pixel_t *pdest, short *pz, short z, pixel_t texel, const span_style_t style, uint alpha )
 {
-	const short z = izi >> 16;
-
 	if( style == SPAN_SOLID || style == SPAN_FILTERED || style == SPAN_TURB ) // in front of everything: r_scan.c saw to it
 		*pdest = texel;
-	else if( *pz <= z && texel != TRANSPARENT_COLOR )
+	else if( *pz <= z + SAME_PLANE && texel != TRANSPARENT_COLOR )
 	{
 		if( style == SPAN_ALPHA )
 		{
@@ -203,28 +205,32 @@ static inline __attribute__(( always_inline )) void R_SpanPixel( pixel_t *pdest,
 	}
 }
 
+// 1 / z is linear along a line: eight pixels of it, and the step to the next eight
+#define DEPTH_ROW( zi, zistepu ) \
+	const float4 row0 = ( zi ) * DEPTH_SCALE + ( zistepu ) * DEPTH_SCALE * (float4){ 0, 1, 2, 3 }; \
+	const float4 row4 = (float4){ 0 } + ( zistepu ) * DEPTH_SCALE * 4, row8 = row4 + row4; \
+	float4       z0 = row0, z1 = row0 + row4
+
 // skip: the first pixels, which don't need it
 static void R_DepthRow( short *pz, float zi, float zistepu, int skip, int count )
 {
-	const int   izistep = (int)( zistepu * 0x8000 * 0x10000 );
-	const uint  izi = (uint)(int)( zi * 0x8000 * 0x10000 ) + (uint)skip * izistep;
-	int         i = 0;
+	DEPTH_ROW( zi + (float)skip * zistepu, zistepu );
 
-	// eight at a time: the upper half of each
-	if( count >= 8 )
+	for( ; count >= 8; count -= 8, pz += 8, z0 += row8, z1 += row8 )
 	{
-		const uint4 step4 = (uint4){ 0 } + (uint)izistep * 4, step8 = step4 + step4;
-		uint4       lo = { izi, izi + (uint)izistep, izi + 2 * (uint)izistep, izi + 3 * (uint)izistep }, hi = lo + step4;
+		const short8 depth = R_FloatDepth8( z0, z1 );
 
-		for( ; i <= count - 8; i += 8, lo += step8, hi += step8 )
-		{
-			const short8 depth = __builtin_shuffle((short8)lo, (short8)hi, (short8){ 1, 3, 5, 7, 9, 11, 13, 15 } );
-
-			memcpy( &pz[i], &depth, sizeof( depth ));
-		}
+		memcpy( pz, &depth, sizeof( depth ));
 	}
-	for( ; i < count; i++ )
-		pz[i] = (int)( izi + (uint)i * izistep ) >> 16;
+	if( count > 0 )
+	{
+		short last[8];
+		const short8 depth = R_FloatDepth8( z0, z1 );
+
+		memcpy( last, &depth, sizeof( last ));
+		for( int i = 0; i < count; i++ )
+			pz[i] = last[i];
+	}
 }
 
 static void R_PlaneDepth( short *depth, float ziorigin, float zistepu, float zistepv, const spanitem_t *span, int skip, int count )
@@ -250,9 +256,9 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 	float tdivz = c->tdivzorigin + dv * c->tdivzstepv + du * c->tdivzstepu;
 	float zi = c->ziorigin + dv * c->zistepv + du * c->zistepu;
 
-	// depth: 1/z is linear along the line
-	const int izistep = (int)( c->zistepu * 0x8000 * 0x10000 );
-	uint      izi = (int)( zi * 0x8000 * 0x10000 );
+	const qboolean deep = style == SPAN_ALPHA || style == SPAN_ADD || style == SPAN_BLEND;
+
+	DEPTH_ROW( zi, c->zistepu );
 
 	float z = (float)0x10000 / zi; // prescale to 16.16 fixed-point
 	int   s = (int)( sdivz * z ) + sadjust;
@@ -265,6 +271,16 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 	{
 		const int n = Q_min( count, 8 );
 		int       sstep = 0, tstep = 0;
+		short     depths[8];
+
+		if( deep )
+		{
+			const short8 some = R_FloatDepth8( z0, z1 );
+
+			memcpy( depths, &some, sizeof( depths ));
+			z0 += row8;
+			z1 += row8;
+		}
 
 		// (the last ones: up to the last pixel itself, so as not to step off the polygon)
 		if( count > 8 )
@@ -305,7 +321,7 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 #define SPAN_FILTER( x, i, c ) Q_max((( x + filter[( span->u + span->count - count + i ) & 1][span->v & 1][c] ) >> 16 ) - 1, 0 )
 #define SPAN_TEXEL( i ) ( style == SPAN_FILTERED ? texture[SPAN_FILTER( s, i, 0 ) + SPAN_FILTER( t, i, 1 ) * width] \
 	: texture[( s >> 16 ) + ( t >> 16 ) * width] )
-#define SPAN_PIXEL( i ) R_SpanPixel( &pdest[i], &pz[i], izi, SPAN_TEXEL( i ), style, alpha ); s += sstep; t += tstep; izi += izistep
+#define SPAN_PIXEL( i ) R_SpanPixel( &pdest[i], &pz[i], deep ? depths[i] : 0, SPAN_TEXEL( i ), style, alpha ); s += sstep; t += tstep
 
 		if( n == 8 && count > 8 )
 		{
@@ -512,13 +528,11 @@ static inline __attribute__(( always_inline )) void R_WaterStyle( const spancmd_
 	const int     width = c->width, smask = width - 1, tmask = c->height - 1;
 	const int     *wave = c->turb;
 	const float   du = (float)span->u, dv = (float)span->v;
-	const uint    izistep = (int)( c->zistepu * 0x8000 * 0x10000 );
 	int           count = span->count;
 
 	float sdivz = c->sdivzorigin + dv * c->sdivzstepv + du * c->sdivzstepu;
 	float tdivz = c->tdivzorigin + dv * c->tdivzstepv + du * c->tdivzstepu;
 	float zi = c->ziorigin + dv * c->zistepv + du * c->zistepu;
-	uint  izi = (int)( zi * 0x8000 * 0x10000 );
 	float z = (float)0x10000 / zi;
 	int   s = (int)( sdivz * z ) + c->sadjust, t = (int)( tdivz * z ) + c->tadjust;
 
@@ -529,7 +543,9 @@ static inline __attribute__(( always_inline )) void R_WaterStyle( const spancmd_
 #define WAVE_T( s, t ) (( t ) + wave[( s ) >> 16 & ( CYCLE - 1 )] )
 	int ws = WAVE_S( s, t ), wt = WAVE_T( s, t );
 
-	for( ; count > 0; count -= 8, pdest += 8, pz += 8, izi += izistep * 8 )
+	DEPTH_ROW( zi, c->zistepu );
+
+	for( ; count > 0; count -= 8, pdest += 8, pz += 8, z0 += row8, z1 += row8 )
 	{
 		const int   n = Q_min( count, 8 );
 		const float ahead = count > 8 ? 8.0f : (float)( n - 1 ); // (the last ones: to the last itself)
@@ -572,14 +588,17 @@ static inline __attribute__(( always_inline )) void R_WaterStyle( const spancmd_
 
 		if( n < 8 )
 		{
+			short depths[8];
+			const short8 some = R_FloatDepth8( z0, z1 );
+
+			memcpy( depths, &some, sizeof( depths ));
 			for( int i = 0; i < n; i++ )
-				R_SpanPixel( &pdest[i], (short *)&pz[i], izi + i * izistep, texel[i >> 2][i & 3], blend ? SPAN_TURB_BLEND : SPAN_TURB, c->alpha );
+				R_SpanPixel( &pdest[i], (short *)&pz[i], depths[i], texel[i >> 2][i & 3], blend ? SPAN_TURB_BLEND : SPAN_TURB, c->alpha );
 			return;
 		}
 
 		if( blend )
 		{
-			const uint4  z0 = { izi, izi + izistep, izi + 2 * izistep, izi + 3 * izistep }, z1 = z0 + 4 * izistep;
 			const uint4  alpha = (uint4){ 0 } + c->alpha;
 			short8       there;
 			uint4        was[2];
@@ -587,7 +606,7 @@ static inline __attribute__(( always_inline )) void R_WaterStyle( const spancmd_
 			memcpy( &there, pz, sizeof( there ));
 			memcpy( was, pdest, sizeof( was ));
 
-			const short8 seen = (short8)( __builtin_shuffle((short8)z0, (short8)z1, (short8){ 1, 3, 5, 7, 9, 11, 13, 15 } ) >= there );
+			const short8 seen = (short8)( R_FloatDepth8( z0, z1 ) >= there - SAME_PLANE );
 			const uint4  seen0 = (uint4)__builtin_shuffle( seen, (short8){ 0, 0, 1, 1, 2, 2, 3, 3 } ) & (uint4)( texel[0] != TRANSPARENT_COLOR );
 			const uint4  seen1 = (uint4)__builtin_shuffle( seen, (short8){ 4, 4, 5, 5, 6, 6, 7, 7 } ) & (uint4)( texel[1] != TRANSPARENT_COLOR );
 
@@ -648,6 +667,7 @@ is a million of them a frame
 static inline __attribute__(( always_inline )) void R_TrianglePixels4( pixel_t *pdest, short *pz, uint4 texel, const uint4 light[3], uint4 zi, const tricmd_t *c, const triangle_style_t style )
 {
 	const short8 zero = { 0 };
+	const int4   z = style != TRI_GLOW ? R_Depth4( zi ) : (int4){ 0 };
 	short8   depth = { 0 };
 	uint64_t four; // depths
 	uint4  was, now;
@@ -656,11 +676,11 @@ static inline __attribute__(( always_inline )) void R_TrianglePixels4( pixel_t *
 	memcpy( &was, pdest, sizeof( was ));
 	if( style != TRI_GLOW )
 	{
-		// each to the upper half of 32 bits, as zi has it
+		// each to the upper half of 32 bits, as z has it
 		// (as one number: put into a vector by way of memory, they stall a Pi 4)
 		memcpy( &four, pz, sizeof( four ));
 		depth = (short8)(long2){ four, 0 };
-		draw &= (int4)( zi & 0xFFFF0000 ) >= (int4)__builtin_shuffle( zero, depth, (short8){ 0, 8, 1, 9, 2, 10, 3, 11 } );
+		draw &= z >= (int4)__builtin_shuffle( zero, depth, (short8){ 0, 8, 1, 9, 2, 10, 3, 11 } );
 	}
 
 	if( style == TRI_ADDITIVE || style == TRI_GLOW || style == TRI_TEXTURE_ADDITIVE )
@@ -700,9 +720,9 @@ static inline __attribute__(( always_inline )) void R_TrianglePixels4( pixel_t *
 	if( style == TRI_FILL )
 	{
 		const short8 upper = { 1, 3, 5, 7, 1, 3, 5, 7 };
-		const short8 z = __builtin_shuffle( (short8)zi, upper ), drawn = __builtin_shuffle( (short8)draw, upper );
+		const short8 upperz = __builtin_shuffle( (short8)z, upper ), drawn = __builtin_shuffle( (short8)draw, upper );
 
-		depth = ( z & drawn ) | ( depth & ~drawn );
+		depth = ( upperz & drawn ) | ( depth & ~drawn );
 		four = ((long2)depth )[0];
 		memcpy( pz, &four, sizeof( four ));
 	}
@@ -796,8 +816,7 @@ static inline __attribute__(( always_inline )) void R_ShineRow( pixel_t *pdest, 
 
 		if( depth )
 		{
-			const int16x8_t z = vreinterpretq_s16_u16( vshrn_high_n_u32( vshrn_n_u32( z0, 16 ), z1, 16 ));
-			const int16x8_t seen = vreinterpretq_s16_u16( vcgeq_s16( z, vld1q_s16( pz )));
+			const int16x8_t seen = vreinterpretq_s16_u16( vcgeq_s16( (int16x8_t)R_Depth8( (uint4)z0, (uint4)z1 ), vld1q_s16( pz )));
 
 			a = vandq_u8( a, vreinterpretq_u8_s32( vmovl_s16( vget_low_s16( seen ))));
 			b = vandq_u8( b, vreinterpretq_u8_s32( vmovl_high_s16( seen )));
@@ -825,7 +844,7 @@ static inline __attribute__(( always_inline )) void R_ShineRow( pixel_t *pdest, 
 		p &= on;
 		for( int i = 0; i < 4 && depth; i++ )
 		{
-			if( (int)( zi + i * zstep ) >> 16 < pz[i] )
+			if( R_Depth( zi + i * zstep ) < pz[i] )
 				p[i] = 0;
 		}
 
@@ -909,7 +928,7 @@ static inline __attribute__(( always_inline )) void R_GlowRow( const tricmd_t *c
 			short8 there;
 
 			memcpy( &there, pz, sizeof( there ));
-			seen = (short8)( __builtin_shuffle((short8)z0, (short8)z1, (short8){ 1, 3, 5, 7, 9, 11, 13, 15 } ) >= there );
+			seen = (short8)( R_Depth8( z0, z1 ) >= there );
 		}
 
 		for( int j = 0; j < 2; j++ )
@@ -1157,7 +1176,7 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const canva
 
 		for( ; i < count; i++, s += c->sstepx, t += c->tstepx, light += c->lstepx, zi += c->zstepx )
 		{
-			const short z = (int)zi >> 16;
+			const short z = style != TRI_GLOW ? R_Depth( zi ) : 0;
 
 			if( style != TRI_GLOW && z < pz[i] )
 				continue;
@@ -1306,7 +1325,7 @@ static inline int R_SkySide( const spanqueue_t *q, const vec3_t line, int u )
 static void R_SkyDepth( short *depth, const spanitem_t *span, int skip, int count )
 {
 	short       *pz = depth + d_zwidth * span->v + span->u + skip;
-	const short far = (int)( -0.9f * 0x8000 * 0x10000 ) >> 16; // farther than everything (as D_BackgroundSurf)
+	const short far = -0x7FFF; // farther than everything in a map (and SAME_PLANE can be taken off)
 
 	for( int i = 0; i < count; i++ )
 		pz[i] = far;

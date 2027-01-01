@@ -89,7 +89,7 @@ void D_ViewChanged( void )
 	*/
 	if( !FBitSet( RI.rvp.flags, RF_DRAW_WORLD ))
 	{
-		memset( d_pzbuffer, 0xff, vid.width * vid.height * sizeof( d_pzbuffer[0] ));
+		memset( d_pzbuffer, 0x80, vid.width * vid.height * sizeof( d_pzbuffer[0] ));
 		R_NoWorldDepth();
 	}
 

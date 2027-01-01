@@ -243,6 +243,14 @@ Then: Opposing Force and Blue Shift.
 * `FS_Printf` of a text longer than its buffer used its arguments twice, and crashed.
 * The loading picture is made for 4:3, was drawn as wide as the screen, and hung from its
   lower edge: on wide screens Gordon had no head (`Con_DrawLoadingPicture`).
+* **Grey bands over the bars of glass doors**, from some way off (c1a0b, and wherever
+  glass runs through its frame): the depth buffer's 16 bits were 32768 / distance in whole
+  numbers, as in Quake. At 256 units the next one is 2 units on, which is how far the glass
+  is behind the front of the bars; at 1000 it is 30. They are the upper bits of a
+  floating-point number now (`R_Depth8` in `r_vector.h`): a quarter of a unit at 1000,
+  in the same two bytes a pixel. Limbs and straps of distant monsters are also in their
+  right order. Compared in 87 maps, 430 pictures: 398 look the same, and in the rest what
+  was behind no longer shows through.
 * The quit signal (SIGTERM) could land on a helper thread, which then hung quitting.
 * Most of a conveyor belt was lit with the light of whichever surface was drawn
   before it.
