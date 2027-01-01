@@ -2960,6 +2960,18 @@ int GAME_EXPORT CL_DecalIndex( int id )
 			}
 		}
 
+#if XASH_RPI
+		// they are in decals.wad: no need to look for every kind of picture
+		if( !gl_texturenum && host.draw_decals[id][0] )
+		{
+			string mipname;
+
+			if( Q_snprintf( mipname, sizeof( mipname ), "%s.mip", host.draw_decals[id] ) > 0 )
+				gl_texturenum = ref.dllFuncs.GL_LoadTexture( mipname, NULL, 0, TF_DECAL );
+			Image_SetForceFlags( IL_LOAD_DECAL );
+		}
+#endif // XASH_RPI
+
 		if( !gl_texturenum )
 			gl_texturenum = ref.dllFuncs.GL_LoadTexture( host.draw_decals[id], NULL, 0, TF_DECAL );
 

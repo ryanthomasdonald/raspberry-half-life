@@ -439,6 +439,55 @@ static void FS_PrintInfo_DIR( searchpath_t *search, char *dst, size_t size )
 	Q_strncpy( dst, search->filename, size );
 }
 
+#if XASH_RPI
+/*
+What is in a folder, for FS_Search. It listed the folder each time: for every picture
+asked for without its extension, which bullet marks are. After a save Linux has forgotten the
+card's folders, and that took a Pi 5 30 ms, in the middle of a fight. The names are known
+already, and whoever writes says so (CG_FolderChanges)
+*/
+static void FS_ListKnown( dir_t *dir, const char *path, const char *netpath, stringlist_t *list )
+{
+	for( const char *next; *path; path = *next ? next + 1 : next )
+	{
+		char name[MAX_SYSPATH];
+
+		next = Q_strchrnul( path, '/' );
+		if( next == path ) // (two slashes)
+			continue;
+		Q_strncpy( name, path, Q_min((size_t)( next - path + 1 ), sizeof( name )));
+
+		const int i = dir->numentries > 0 ? FS_FindDirEntry( dir, name, false ) : -1;
+
+		if( i < 0 )
+		{
+			listdirectory( list, netpath, false );
+			return;
+		}
+		dir = &dir->entries[i];
+	}
+
+	if( dir->numentries == DIRENTRY_NOT_SCANNED )
+		FS_PopulateDirEntries( dir, netpath );
+
+	const uint changes = CG_FolderChanges( netpath );
+
+	if( dir->numentries < 0 || dir->changes != changes )
+	{
+		listdirectory( list, netpath, false );
+		if( dir->numentries > 0 && list->numstrings > 0 )
+		{
+			FS_MergeDirEntries( dir, list );
+			dir->changes = changes;
+		}
+		return;
+	}
+
+	for( int i = 0; i < dir->numentries; i++ )
+		stringlistappend( list, dir->entries[i].name );
+}
+#endif // XASH_RPI
+
 static int FS_FindFile_DIR( searchpath_t *search, const char *path, char *fixedname, size_t len )
 {
 	char netpath[MAX_SYSPATH];
@@ -482,7 +531,11 @@ static void FS_Search_DIR( searchpath_t *search, stringlist_t *list, const char 
 	}
 
 	stringlistinit( &dirlist );
+#if XASH_RPI
+	FS_ListKnown( search->dir, basepath, netpath, &dirlist );
+#else // !XASH_RPI
 	listdirectory( &dirlist, netpath, false );
+#endif // !XASH_RPI
 
 	Q_strncpy( temp, basepath, sizeof( temp ));
 

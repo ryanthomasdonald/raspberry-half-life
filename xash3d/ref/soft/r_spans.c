@@ -1664,6 +1664,7 @@ static void R_EndSpans( void )
 
 	R_DrawStrips( running );
 	R_WaitHelpers();
+	R_PictureChanged();
 
 	R_EmptyQueue( running );
 	running = NULL;

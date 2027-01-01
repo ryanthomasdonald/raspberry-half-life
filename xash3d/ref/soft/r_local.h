@@ -277,7 +277,7 @@ extern gl_globals_t   tr;
 #define r_numEntities ( tr.draw_list->num_solid_entities + tr.draw_list->num_trans_entities )
 #define r_numStatics  ( r_stats.c_client_ents )
 
-#define SMALL_PICTURES 3
+#define SMALL_PICTURES 32 // (the menu has all of its buttons in one picture)
 
 typedef struct
 {
@@ -311,6 +311,7 @@ typedef struct image_s
 	short          (*lit)[2];                               // see R_LitRows
 
 	smallpic_t     small[SMALL_PICTURES];                   // see R_SmallPicture
+	short          (*trim)[2];                              // see R_TrimPicture
 
 	uint           hashValue;
 	struct image_s *nextHash;
@@ -1057,6 +1058,9 @@ void R_InitCaches( void );
 void R_BlitScreen( void );
 void R_KeepPicture( void );
 void R_FinishPictures( void );
+void R_PictureChanged( void );
+void R_ForgetKept( void );
+extern uint r_texturechanges;
 void R_FreeSmallPicture( image_t *pic );
 extern uint r_smalltexels;
 qboolean R_InitBlit( qboolean gl );

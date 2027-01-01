@@ -1751,6 +1751,13 @@ void CL_RegisterResources( sizebuf_t *msg, connprotocol_t proto )
 			// tell rendering system we have a new set of models.
 			ref.dllFuncs.R_NewMap ();
 
+#if XASH_RPI
+			// all the marks there are, now: the first shot, or explosion, of each kind
+			// had to wait for its own. (The next levels have them already)
+			for( i = 1; i < MAX_DECALS && host.draw_decals[i][0]; i++ )
+				CL_DecalIndex( i );
+#endif // XASH_RPI
+
 			Mod_LoadDetailTextures( cl.worldmodel );
 
 			// check if this map must start from dark screen
