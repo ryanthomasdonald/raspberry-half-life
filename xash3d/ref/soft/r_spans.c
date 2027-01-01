@@ -77,6 +77,14 @@ typedef struct
 	triangle_style_t style;
 } tricmd_t;
 
+// what is drawn on: the picture and its depth, or a strip of them that is this core's own
+// (R_DrawStrip). Both begin where the screen's first line is, or would be
+typedef struct
+{
+	pixel_t *pixels;
+	short   *depth;
+} canvas_t;
+
 typedef struct
 {
 	surfjob_t  *jobs;
@@ -103,7 +111,7 @@ typedef struct
 	vec3_t     skyorigin, skystepu, skystepv; // the view ray of the pixel 0, 0, and to the next ones
 
 	atomic_int nextjob, jobsdone; // surface to light
-	atomic_int next;              // strip to draw
+	atomic_int next;              // strip to draw, in plan.order
 	unsigned int batch;
 } spanqueue_t;
 
@@ -117,6 +125,8 @@ static struct
 	const scanspans_t *bands[MAX_WORLD];
 	int      numbands, stripseach, numsurfs;
 	qboolean open;
+	qboolean whole; // it is all of the screen (R_SetupFrameQ)
+	qboolean split; // two queues have a part of it each
 
 	// for R_WorldDepth
 	struct { float ziorigin, zistepu, zistepv; enum { DEPTH_NONE, DEPTH_PLANE, DEPTH_SKY } kind; } *depths; // of the surfaces
@@ -126,6 +136,28 @@ static struct
 
 #define DEPTH_BLOCK 32
 #define DEPTH_WIDTH ( 64 * DEPTH_BLOCK ) // (VID_Fits: 1920 at most)
+
+// the order of the strips. Something is drawn over some of them: smoke, lightning, a
+// monster, the HUD. (As it was in the last frame.) The others come first
+static struct
+{
+	byte     order[MAX_STRIPS];
+	int      numstrips;
+	int      early;             // so many are drawn while the rest of the view is worked out
+	uint64_t over[MAX_STRIPS];  // what is drawn over it: a bit for DEPTH_BLOCK pixels
+	qboolean held;              // the view is complete, and waits for the HUD
+	spanqueue_t *view[2];       // R_DrawRest's
+	int      numview;
+	void     (*pictures)( int top, int bottom, pixel_t *pixels );
+	atomic_int next;
+} plan;
+
+// one strip, in the core's own cache
+static __thread struct
+{
+	pixel_t pixels[( 1 << STRIP_SHIFT ) * MAXWIDTH];
+	short   depth[( 1 << STRIP_SHIFT ) * MAXWIDTH];
+} own __attribute__(( aligned( 64 )));
 
 static void R_AttachWorld( spanqueue_t *q );
 
@@ -143,6 +175,10 @@ static struct
 	qboolean        quit;
 } pool = { .lock = PTHREAD_MUTEX_INITIALIZER, .go = PTHREAD_COND_INITIALIZER, .done = PTHREAD_COND_INITIALIZER };
 
+// Glass or a grating may be in the very plane of a wall, which is then worked out twice, and
+// not to the last bit the same. It is in front of the wall
+#define SAME_PLANE 1
+
 /*
 ==============
 R_SpanStyle
@@ -152,13 +188,11 @@ others': R_WorldDepth). The perspective is right every 8 pixels, and straight be
 them
 ==============
 */
-static inline __attribute__(( always_inline )) void R_SpanPixel( pixel_t *pdest, short *pz, int izi, pixel_t texel, const span_style_t style, uint alpha )
+static inline __attribute__(( always_inline )) void R_SpanPixel( pixel_t *pdest, short *pz, short z, pixel_t texel, const span_style_t style, uint alpha )
 {
-	const short z = izi >> 16;
-
 	if( style == SPAN_SOLID || style == SPAN_FILTERED || style == SPAN_TURB ) // in front of everything: r_scan.c saw to it
 		*pdest = texel;
-	else if( *pz <= z && texel != TRANSPARENT_COLOR )
+	else if( *pz <= z + SAME_PLANE && texel != TRANSPARENT_COLOR )
 	{
 		if( style == SPAN_ALPHA )
 		{
@@ -171,41 +205,45 @@ static inline __attribute__(( always_inline )) void R_SpanPixel( pixel_t *pdest,
 	}
 }
 
+// 1 / z is linear along a line: eight pixels of it, and the step to the next eight
+#define DEPTH_ROW( zi, zistepu ) \
+	const float4 row0 = ( zi ) * DEPTH_SCALE + ( zistepu ) * DEPTH_SCALE * (float4){ 0, 1, 2, 3 }; \
+	const float4 row4 = (float4){ 0 } + ( zistepu ) * DEPTH_SCALE * 4, row8 = row4 + row4; \
+	float4       z0 = row0, z1 = row0 + row4
+
 // skip: the first pixels, which don't need it
 static void R_DepthRow( short *pz, float zi, float zistepu, int skip, int count )
 {
-	const int   izistep = (int)( zistepu * 0x8000 * 0x10000 );
-	const uint  izi = (uint)(int)( zi * 0x8000 * 0x10000 ) + (uint)skip * izistep;
-	int         i = 0;
+	DEPTH_ROW( zi + (float)skip * zistepu, zistepu );
 
-	// eight at a time: the upper half of each
-	if( count >= 8 )
+	for( ; count >= 8; count -= 8, pz += 8, z0 += row8, z1 += row8 )
 	{
-		const uint4 step4 = (uint4){ 0 } + (uint)izistep * 4, step8 = step4 + step4;
-		uint4       lo = { izi, izi + (uint)izistep, izi + 2 * (uint)izistep, izi + 3 * (uint)izistep }, hi = lo + step4;
+		const short8 depth = R_FloatDepth8( z0, z1 );
 
-		for( ; i <= count - 8; i += 8, lo += step8, hi += step8 )
-		{
-			const short8 depth = __builtin_shuffle((short8)lo, (short8)hi, (short8){ 1, 3, 5, 7, 9, 11, 13, 15 } );
-
-			memcpy( &pz[i], &depth, sizeof( depth ));
-		}
+		memcpy( pz, &depth, sizeof( depth ));
 	}
-	for( ; i < count; i++ )
-		pz[i] = (int)( izi + (uint)i * izistep ) >> 16;
+	if( count > 0 )
+	{
+		short last[8];
+		const short8 depth = R_FloatDepth8( z0, z1 );
+
+		memcpy( last, &depth, sizeof( last ));
+		for( int i = 0; i < count; i++ )
+			pz[i] = last[i];
+	}
 }
 
-static void R_PlaneDepth( float ziorigin, float zistepu, float zistepv, const spanitem_t *span, int skip, int count )
+static void R_PlaneDepth( short *depth, float ziorigin, float zistepu, float zistepv, const spanitem_t *span, int skip, int count )
 {
-	R_DepthRow( d_pzbuffer + d_zwidth * span->v + span->u + skip, ziorigin + (float)span->v * zistepv + (float)span->u * zistepu, zistepu, skip, count );
+	R_DepthRow( depth + d_zwidth * span->v + span->u + skip, ziorigin + (float)span->v * zistepv + (float)span->u * zistepu, zistepu, skip, count );
 }
 
 static const int filter[2][2][2] = { { { 16384, 0 }, { 49152, 32768 } }, { { 32768, 49152 }, { 0, 16384 } } };
 
-static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t *c, const spanitem_t *span, pixel_t *row, const span_style_t style )
+static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t *c, const spanitem_t *span, pixel_t *row, short *depth, const span_style_t style )
 {
 	pixel_t       *pdest = row + span->u;
-	short         *pz = d_pzbuffer + d_zwidth * span->v + span->u;
+	short         *pz = depth + d_zwidth * span->v + span->u;
 	const pixel_t *texture = c->texture;
 	const int     width = c->width;
 	const int     sadjust = c->sadjust, tadjust = c->tadjust, smax = c->smax, tmax = c->tmax;
@@ -218,9 +256,9 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 	float tdivz = c->tdivzorigin + dv * c->tdivzstepv + du * c->tdivzstepu;
 	float zi = c->ziorigin + dv * c->zistepv + du * c->zistepu;
 
-	// depth: 1/z is linear along the line
-	const int izistep = (int)( c->zistepu * 0x8000 * 0x10000 );
-	uint      izi = (int)( zi * 0x8000 * 0x10000 );
+	const qboolean deep = style == SPAN_ALPHA || style == SPAN_ADD || style == SPAN_BLEND;
+
+	DEPTH_ROW( zi, c->zistepu );
 
 	float z = (float)0x10000 / zi; // prescale to 16.16 fixed-point
 	int   s = (int)( sdivz * z ) + sadjust;
@@ -233,6 +271,16 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 	{
 		const int n = Q_min( count, 8 );
 		int       sstep = 0, tstep = 0;
+		short     depths[8];
+
+		if( deep )
+		{
+			const short8 some = R_FloatDepth8( z0, z1 );
+
+			memcpy( depths, &some, sizeof( depths ));
+			z0 += row8;
+			z1 += row8;
+		}
 
 		// (the last ones: up to the last pixel itself, so as not to step off the polygon)
 		if( count > 8 )
@@ -273,7 +321,7 @@ static inline __attribute__(( always_inline )) void R_SpanStyle( const spancmd_t
 #define SPAN_FILTER( x, i, c ) Q_max((( x + filter[( span->u + span->count - count + i ) & 1][span->v & 1][c] ) >> 16 ) - 1, 0 )
 #define SPAN_TEXEL( i ) ( style == SPAN_FILTERED ? texture[SPAN_FILTER( s, i, 0 ) + SPAN_FILTER( t, i, 1 ) * width] \
 	: texture[( s >> 16 ) + ( t >> 16 ) * width] )
-#define SPAN_PIXEL( i ) R_SpanPixel( &pdest[i], &pz[i], izi, SPAN_TEXEL( i ), style, alpha ); s += sstep; t += tstep; izi += izistep
+#define SPAN_PIXEL( i ) R_SpanPixel( &pdest[i], &pz[i], deep ? depths[i] : 0, SPAN_TEXEL( i ), style, alpha ); s += sstep; t += tstep
 
 		if( n == 8 && count > 8 )
 		{
@@ -421,7 +469,7 @@ static void R_SolidSpan( const spancmd_t *c, const spanitem_t *span, pixel_t *ro
 #else
 static void R_SolidSpan( const spancmd_t *c, const spanitem_t *span, pixel_t *row )
 {
-	R_SpanStyle( c, span, row, SPAN_SOLID );
+	R_SpanStyle( c, span, row, d_pzbuffer, SPAN_SOLID ); // (which has no use for the depth)
 }
 #endif
 
@@ -472,21 +520,19 @@ only in the distance, where 8 pixels are a good part of one, it is every pixel's
 */
 #define WAVE_FAR ( 16 << 16 ) // texels in 8 pixels: an eighth of a wave
 
-static inline __attribute__(( always_inline )) void R_WaterStyle( const spancmd_t *c, const spanitem_t *span, pixel_t *row, const qboolean blend )
+static inline __attribute__(( always_inline )) void R_WaterStyle( const spancmd_t *c, const spanitem_t *span, pixel_t *row, const short *depth, const qboolean blend )
 {
 	pixel_t       *pdest = row + span->u;
-	const short   *pz = d_pzbuffer + d_zwidth * span->v + span->u;
+	const short   *pz = depth + d_zwidth * span->v + span->u;
 	const pixel_t *texture = c->texture;
 	const int     width = c->width, smask = width - 1, tmask = c->height - 1;
 	const int     *wave = c->turb;
 	const float   du = (float)span->u, dv = (float)span->v;
-	const uint    izistep = (int)( c->zistepu * 0x8000 * 0x10000 );
 	int           count = span->count;
 
 	float sdivz = c->sdivzorigin + dv * c->sdivzstepv + du * c->sdivzstepu;
 	float tdivz = c->tdivzorigin + dv * c->tdivzstepv + du * c->tdivzstepu;
 	float zi = c->ziorigin + dv * c->zistepv + du * c->zistepu;
-	uint  izi = (int)( zi * 0x8000 * 0x10000 );
 	float z = (float)0x10000 / zi;
 	int   s = (int)( sdivz * z ) + c->sadjust, t = (int)( tdivz * z ) + c->tadjust;
 
@@ -497,7 +543,9 @@ static inline __attribute__(( always_inline )) void R_WaterStyle( const spancmd_
 #define WAVE_T( s, t ) (( t ) + wave[( s ) >> 16 & ( CYCLE - 1 )] )
 	int ws = WAVE_S( s, t ), wt = WAVE_T( s, t );
 
-	for( ; count > 0; count -= 8, pdest += 8, pz += 8, izi += izistep * 8 )
+	DEPTH_ROW( zi, c->zistepu );
+
+	for( ; count > 0; count -= 8, pdest += 8, pz += 8, z0 += row8, z1 += row8 )
 	{
 		const int   n = Q_min( count, 8 );
 		const float ahead = count > 8 ? 8.0f : (float)( n - 1 ); // (the last ones: to the last itself)
@@ -540,14 +588,17 @@ static inline __attribute__(( always_inline )) void R_WaterStyle( const spancmd_
 
 		if( n < 8 )
 		{
+			short depths[8];
+			const short8 some = R_FloatDepth8( z0, z1 );
+
+			memcpy( depths, &some, sizeof( depths ));
 			for( int i = 0; i < n; i++ )
-				R_SpanPixel( &pdest[i], (short *)&pz[i], izi + i * izistep, texel[i >> 2][i & 3], blend ? SPAN_TURB_BLEND : SPAN_TURB, c->alpha );
+				R_SpanPixel( &pdest[i], (short *)&pz[i], depths[i], texel[i >> 2][i & 3], blend ? SPAN_TURB_BLEND : SPAN_TURB, c->alpha );
 			return;
 		}
 
 		if( blend )
 		{
-			const uint4  z0 = { izi, izi + izistep, izi + 2 * izistep, izi + 3 * izistep }, z1 = z0 + 4 * izistep;
 			const uint4  alpha = (uint4){ 0 } + c->alpha;
 			short8       there;
 			uint4        was[2];
@@ -555,7 +606,7 @@ static inline __attribute__(( always_inline )) void R_WaterStyle( const spancmd_
 			memcpy( &there, pz, sizeof( there ));
 			memcpy( was, pdest, sizeof( was ));
 
-			const short8 seen = (short8)( __builtin_shuffle((short8)z0, (short8)z1, (short8){ 1, 3, 5, 7, 9, 11, 13, 15 } ) >= there );
+			const short8 seen = (short8)( R_FloatDepth8( z0, z1 ) >= there - SAME_PLANE );
 			const uint4  seen0 = (uint4)__builtin_shuffle( seen, (short8){ 0, 0, 1, 1, 2, 2, 3, 3 } ) & (uint4)( texel[0] != TRANSPARENT_COLOR );
 			const uint4  seen1 = (uint4)__builtin_shuffle( seen, (short8){ 4, 4, 5, 5, 6, 6, 7, 7 } ) & (uint4)( texel[1] != TRANSPARENT_COLOR );
 
@@ -576,19 +627,19 @@ static void R_DrawFlatSpan( const spancmd_t *c, const spanitem_t *span, pixel_t 
 		pdest[i] = c->color;
 }
 
-// row: where that line begins, in the picture or elsewhere. (Its depth is another matter)
-static void R_DrawSurfaceSpan( const spancmd_t *c, const spanitem_t *span, pixel_t *row )
+// row: where that line begins, in the picture or elsewhere
+static void R_DrawSurfaceSpan( const spancmd_t *c, const spanitem_t *span, pixel_t *row, short *depth )
 {
 	switch( c->style )
 	{
 	case SPAN_SOLID: R_SolidSpan( c, span, row ); break;
-	case SPAN_FILTERED: R_SpanStyle( c, span, row, SPAN_FILTERED ); break;
+	case SPAN_FILTERED: R_SpanStyle( c, span, row, depth, SPAN_FILTERED ); break;
 	case SPAN_FLAT: R_DrawFlatSpan( c, span, row ); break;
-	case SPAN_ALPHA: R_SpanStyle( c, span, row, SPAN_ALPHA ); break;
-	case SPAN_BLEND: R_SpanStyle( c, span, row, SPAN_BLEND ); break;
-	case SPAN_ADD: R_SpanStyle( c, span, row, SPAN_ADD ); break;
-	case SPAN_TURB: R_WaterStyle( c, span, row, false ); break;
-	case SPAN_TURB_BLEND: R_WaterStyle( c, span, row, true ); break;
+	case SPAN_ALPHA: R_SpanStyle( c, span, row, depth, SPAN_ALPHA ); break;
+	case SPAN_BLEND: R_SpanStyle( c, span, row, depth, SPAN_BLEND ); break;
+	case SPAN_ADD: R_SpanStyle( c, span, row, depth, SPAN_ADD ); break;
+	case SPAN_TURB: R_WaterStyle( c, span, row, depth, false ); break;
+	case SPAN_TURB_BLEND: R_WaterStyle( c, span, row, depth, true ); break;
 	case SPAN_SKY: break;
 	}
 }
@@ -616,6 +667,7 @@ is a million of them a frame
 static inline __attribute__(( always_inline )) void R_TrianglePixels4( pixel_t *pdest, short *pz, uint4 texel, const uint4 light[3], uint4 zi, const tricmd_t *c, const triangle_style_t style )
 {
 	const short8 zero = { 0 };
+	const int4   z = style != TRI_GLOW ? R_Depth4( zi ) : (int4){ 0 };
 	short8   depth = { 0 };
 	uint64_t four; // depths
 	uint4  was, now;
@@ -624,11 +676,11 @@ static inline __attribute__(( always_inline )) void R_TrianglePixels4( pixel_t *
 	memcpy( &was, pdest, sizeof( was ));
 	if( style != TRI_GLOW )
 	{
-		// each to the upper half of 32 bits, as zi has it
+		// each to the upper half of 32 bits, as z has it
 		// (as one number: put into a vector by way of memory, they stall a Pi 4)
 		memcpy( &four, pz, sizeof( four ));
 		depth = (short8)(long2){ four, 0 };
-		draw &= (int4)( zi & 0xFFFF0000 ) >= (int4)__builtin_shuffle( zero, depth, (short8){ 0, 8, 1, 9, 2, 10, 3, 11 } );
+		draw &= z >= (int4)__builtin_shuffle( zero, depth, (short8){ 0, 8, 1, 9, 2, 10, 3, 11 } );
 	}
 
 	if( style == TRI_ADDITIVE || style == TRI_GLOW || style == TRI_TEXTURE_ADDITIVE )
@@ -668,9 +720,9 @@ static inline __attribute__(( always_inline )) void R_TrianglePixels4( pixel_t *
 	if( style == TRI_FILL )
 	{
 		const short8 upper = { 1, 3, 5, 7, 1, 3, 5, 7 };
-		const short8 z = __builtin_shuffle( (short8)zi, upper ), drawn = __builtin_shuffle( (short8)draw, upper );
+		const short8 upperz = __builtin_shuffle( (short8)z, upper ), drawn = __builtin_shuffle( (short8)draw, upper );
 
-		depth = ( z & drawn ) | ( depth & ~drawn );
+		depth = ( upperz & drawn ) | ( depth & ~drawn );
 		four = ((long2)depth )[0];
 		memcpy( pz, &four, sizeof( four ));
 	}
@@ -764,8 +816,7 @@ static inline __attribute__(( always_inline )) void R_ShineRow( pixel_t *pdest, 
 
 		if( depth )
 		{
-			const int16x8_t z = vreinterpretq_s16_u16( vshrn_high_n_u32( vshrn_n_u32( z0, 16 ), z1, 16 ));
-			const int16x8_t seen = vreinterpretq_s16_u16( vcgeq_s16( z, vld1q_s16( pz )));
+			const int16x8_t seen = vreinterpretq_s16_u16( vcgeq_s16( (int16x8_t)R_Depth8( (uint4)z0, (uint4)z1 ), vld1q_s16( pz )));
 
 			a = vandq_u8( a, vreinterpretq_u8_s32( vmovl_s16( vget_low_s16( seen ))));
 			b = vandq_u8( b, vreinterpretq_u8_s32( vmovl_high_s16( seen )));
@@ -793,7 +844,7 @@ static inline __attribute__(( always_inline )) void R_ShineRow( pixel_t *pdest, 
 		p &= on;
 		for( int i = 0; i < 4 && depth; i++ )
 		{
-			if( (int)( zi + i * zstep ) >> 16 < pz[i] )
+			if( R_Depth( zi + i * zstep ) < pz[i] )
 				p[i] = 0;
 		}
 
@@ -877,7 +928,7 @@ static inline __attribute__(( always_inline )) void R_GlowRow( const tricmd_t *c
 			short8 there;
 
 			memcpy( &there, pz, sizeof( there ));
-			seen = (short8)( __builtin_shuffle((short8)z0, (short8)z1, (short8){ 1, 3, 5, 7, 9, 11, 13, 15 } ) >= there );
+			seen = (short8)( R_Depth8( z0, z1 ) >= there );
 		}
 
 		for( int j = 0; j < 2; j++ )
@@ -1006,7 +1057,7 @@ static int R_TrimRow( const tricmd_t *c, int s, int t, int t2, int *count )
 	return start;
 }
 
-static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricmd_t *c, int first, int last, qboolean apart, const triangle_style_t style )
+static inline __attribute__(( always_inline )) void R_TriangleStyle( const canvas_t *on, const tricmd_t *c, int first, int last, qboolean apart, const triangle_style_t style )
 {
 	const uint tintr = c->tint[0], tintg = c->tint[1], tintb = c->tint[2];
 	const uint coloralpha = c->alpha;
@@ -1075,8 +1126,8 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 			zi += skip * (uint)c->zstepx;
 		}
 
-		pixel_t *pdest = d_viewbuffer + v * r_screenwidth + left;
-		short   *pz = d_pzbuffer + v * d_zwidth + left;
+		pixel_t *pdest = on->pixels + v * r_screenwidth + left;
+		short   *pz = on->depth + v * d_zwidth + left;
 
 		int i = 0;
 
@@ -1125,7 +1176,7 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 
 		for( ; i < count; i++, s += c->sstepx, t += c->tstepx, light += c->lstepx, zi += c->zstepx )
 		{
-			const short z = (int)zi >> 16;
+			const short z = style != TRI_GLOW ? R_Depth( zi ) : 0;
 
 			if( style != TRI_GLOW && z < pz[i] )
 				continue;
@@ -1172,13 +1223,13 @@ static inline __attribute__(( always_inline )) void R_TriangleStyle( const tricm
 	}
 }
 
-static void R_DrawTriangleLines( const tricmd_t *c, int first, int last )
+static void R_DrawTriangleLines( const canvas_t *on, const tricmd_t *c, int first, int last )
 {
 	switch( c->style )
 	{
-	case TRI_FILL: R_TriangleStyle( c, first, last, false, TRI_FILL ); break;
-	case TRI_BLENDED: R_TriangleStyle( c, first, last, false, TRI_BLENDED ); break;
-	case TRI_TEXTURE_BLENDED: R_TriangleStyle( c, first, last, false, TRI_TEXTURE_BLENDED ); break;
+	case TRI_FILL: R_TriangleStyle( on, c, first, last, false, TRI_FILL ); break;
+	case TRI_BLENDED: R_TriangleStyle( on, c, first, last, false, TRI_BLENDED ); break;
+	case TRI_TEXTURE_BLENDED: R_TriangleStyle( on, c, first, last, false, TRI_TEXTURE_BLENDED ); break;
 	case TRI_ADDITIVE:
 	{
 		// a beam's texels are fetched first and lit after that: on a Pi 4 7.2 ns a pixel, not
@@ -1187,13 +1238,13 @@ static void R_DrawTriangleLines( const tricmd_t *c, int first, int last )
 		const int width = Q_max( c->u[0], Q_max( c->u[1], c->u[2] )) - Q_min( c->u[0], Q_min( c->u[1], c->u[2] ));
 
 		if( lines * width > 1000 )
-			R_TriangleStyle( c, first, last, true, TRI_ADDITIVE );
-		else R_TriangleStyle( c, first, last, false, TRI_ADDITIVE );
+			R_TriangleStyle( on, c, first, last, true, TRI_ADDITIVE );
+		else R_TriangleStyle( on, c, first, last, false, TRI_ADDITIVE );
 		break;
 	}
-	case TRI_TEXTURE_ADDITIVE: R_TriangleStyle( c, first, last, false, TRI_TEXTURE_ADDITIVE ); break;
-	case TRI_GLOW: R_TriangleStyle( c, first, last, false, TRI_GLOW ); break;
-	case TRI_ENTITY_BLENDED: R_TriangleStyle( c, first, last, false, TRI_ENTITY_BLENDED ); break;
+	case TRI_TEXTURE_ADDITIVE: R_TriangleStyle( on, c, first, last, false, TRI_TEXTURE_ADDITIVE ); break;
+	case TRI_GLOW: R_TriangleStyle( on, c, first, last, false, TRI_GLOW ); break;
+	case TRI_ENTITY_BLENDED: R_TriangleStyle( on, c, first, last, false, TRI_ENTITY_BLENDED ); break;
 	}
 }
 
@@ -1271,10 +1322,10 @@ static inline int R_SkySide( const spanqueue_t *q, const vec3_t line, int u )
 	return R_SkyboxAxisFromDir( ray );
 }
 
-static void R_SkyDepth( const spanitem_t *span, int skip, int count )
+static void R_SkyDepth( short *depth, const spanitem_t *span, int skip, int count )
 {
-	short       *pz = d_pzbuffer + d_zwidth * span->v + span->u + skip;
-	const short far = (int)( -0.9f * 0x8000 * 0x10000 ) >> 16; // farther than everything (as D_BackgroundSurf)
+	short       *pz = depth + d_zwidth * span->v + span->u + skip;
+	const short far = -0x7FFF; // farther than everything in a map (and SAME_PLANE can be taken off)
 
 	for( int i = 0; i < count; i++ )
 		pz[i] = far;
@@ -1313,12 +1364,12 @@ static void R_DrawSkySpan( const spanqueue_t *q, const spanitem_t *span, pixel_t
 }
 
 // the triangles from r on, up to something else: returns the last
-static const spanitem_t *R_DrawTriangles( const spanqueue_t *q, const spanitem_t *r, const spanitem_t *end, int strip )
+static const spanitem_t *R_DrawTriangles( const canvas_t *on, const spanqueue_t *q, const spanitem_t *r, const spanitem_t *end, int strip )
 {
 	const int first = strip << STRIP_SHIFT, last = first + ( 1 << STRIP_SHIFT );
 
 	for( ; r < end && r->count < 0; r++ )
-		R_DrawTriangleLines( &q->tris[r->cmd], first, last );
+		R_DrawTriangleLines( on, &q->tris[r->cmd], first, last );
 	return r - 1;
 }
 
@@ -1331,7 +1382,7 @@ and beams. All of it is two megabytes a frame, that go to the memory while the p
 has to, and most are never looked at
 ==============
 */
-static void R_WorldDepthPart( int strip, uint64_t blocks )
+static void R_WorldDepthPart( short *depth, int strip, uint64_t blocks )
 {
 	const int band = world.numbands ? ( strip - ( world.bands[0]->first >> STRIP_SHIFT )) / world.stripseach : -1;
 
@@ -1360,27 +1411,28 @@ static void R_WorldDepthPart( int strip, uint64_t blocks )
 			const int right = Q_min(( b + 1 ) * DEPTH_BLOCK, last );
 
 			if( world.depths[r->cmd].kind == DEPTH_PLANE )
-				R_PlaneDepth( world.depths[r->cmd].ziorigin, world.depths[r->cmd].zistepu, world.depths[r->cmd].zistepv, r, left - r->u, right - left );
-			else R_SkyDepth( r, left - r->u, right - left );
+				R_PlaneDepth( depth, world.depths[r->cmd].ziorigin, world.depths[r->cmd].zistepu, world.depths[r->cmd].zistepv, r, left - r->u, right - left );
+			else R_SkyDepth( depth, r, left - r->u, right - left );
 		}
 	}
 }
 
-static void R_WorldDepth( const spanqueue_t *q, int strip )
+// what a queue draws over a strip: its blocks. depth: those where it matters what is in front
+static uint64_t R_OverStrip( const spanqueue_t *q, int strip, uint64_t *depth )
 {
-	uint64_t blocks = 0;
+	uint64_t over = 0;
 
 	for( int i = q->first[strip]; i < q->first[strip + 1]; i++ )
 	{
 		const spanitem_t *r = &q->sorted[i];
 		int from = r->u, to = r->u + r->count;
+		qboolean glow = false;
 
 		if( r->count < 0 )
 		{
 			const tricmd_t *c = &q->tris[r->cmd];
 
-			if( c->style == TRI_GLOW )
-				continue;
+			glow = c->style == TRI_GLOW;
 			from = Q_min( c->u[0], Q_min( c->u[1], c->u[2] ));
 			to = Q_max( c->u[0], Q_max( c->u[1], c->u[2] ));
 		}
@@ -1389,12 +1441,15 @@ static void R_WorldDepth( const spanqueue_t *q, int strip )
 		from = Q_max( from, 0 ) / DEPTH_BLOCK;
 		to = Q_min(( to + 7 ) / DEPTH_BLOCK, 63 );
 		if( from <= to )
-			blocks |= ( ~0ull >> ( 63 - to )) & ( ~0ull << from );
-	}
+		{
+			const uint64_t blocks = ( ~0ull >> ( 63 - to )) & ( ~0ull << from );
 
-	// (what is there already may have models in it)
-	R_WorldDepthPart( strip, blocks & ~world.known[strip] );
-	world.known[strip] |= blocks;
+			over |= blocks;
+			if( !glow )
+				*depth |= blocks;
+		}
+	}
+	return over;
 }
 
 // no world this time: the depth is cleared, all of it (R_SetupFrameQ)
@@ -1431,14 +1486,15 @@ static void R_StoreLine( pixel_t *to, const pixel_t *from, int count )
 	memcpy( to, from, count * sizeof( pixel_t ));
 }
 
-static void R_DrawWorldStrip( const spanqueue_t *q, const scanspans_t *w, int strip )
+// apart: line by line in the cache first. (A strip of the core's own is there already)
+static void R_DrawWorldStrip( const canvas_t *on, const spanqueue_t *q, const scanspans_t *w, int strip, const qboolean apart )
 {
 	static __thread pixel_t line[DEPTH_WIDTH] __attribute__(( aligned( 64 )));
 	const spanitem_t *end = &w->items[w->strips[strip + 1]];
 
 	for( const spanitem_t *r = &w->items[w->strips[strip]]; r < end; )
 	{
-		pixel_t *row = d_viewbuffer + r_screenwidth * r->v;
+		pixel_t *row = on->pixels + r_screenwidth * r->v, *to = apart ? line : row;
 		const int first = r->u, v = r->v;
 		int next = first;
 
@@ -1450,26 +1506,147 @@ static void R_DrawWorldStrip( const spanqueue_t *q, const scanspans_t *w, int st
 			if( !R_OpaqueStyle( c->style ))
 				break;
 			if( c->style == SPAN_SKY )
-				R_DrawSkySpan( q, r, line );
-			else R_DrawSurfaceSpan( c, r, line );
+				R_DrawSkySpan( q, r, to );
+			else R_DrawSurfaceSpan( c, r, to, on->depth );
 			next += r->count;
 		}
 		if( next > first )
 		{
-			R_StoreLine( row + first, line + first, next - first );
+			if( apart )
+				R_StoreLine( row + first, line + first, next - first );
 			continue;
 		}
 		if( q->worldcmds[r->cmd] >= 0 )
-			R_DrawSurfaceSpan( &q->cmds[q->worldcmds[r->cmd]], r, row );
+			R_DrawSurfaceSpan( &q->cmds[q->worldcmds[r->cmd]], r, row, on->depth );
 		r++;
 	}
 }
 
-static void R_DrawStrips( void *arg )
+// the part of the world that has this strip
+static const scanspans_t *R_WorldBand( const spanqueue_t *q, int strip )
 {
-	spanqueue_t *q = arg;
-	const int numstrips = ( vid.height + ( 1 << STRIP_SHIFT ) - 1 ) >> STRIP_SHIFT;
-	int job, strip;
+	const int n = q->numworld ? ( strip - ( q->world[0]->first >> STRIP_SHIFT )) / q->worldstrips : -1;
+
+	return n >= 0 && n < q->numworld ? q->world[n] : NULL;
+}
+
+// is there something for each of the strip's pixels? (Outside of a map there isn't)
+static qboolean R_WorldCovers( const spanqueue_t *q, const scanspans_t *w, int strip, int lines )
+{
+	int pixels = 0;
+
+	for( const spanitem_t *r = &w->items[w->strips[strip]], *end = &w->items[w->strips[strip + 1]]; r < end; r++ )
+	{
+		if( q->worldcmds[r->cmd] < 0 || !R_OpaqueStyle( q->cmds[q->worldcmds[r->cmd]].style ))
+			return false;
+		pixels += r->count;
+	}
+	return pixels == lines * r_screenwidth;
+}
+
+static void R_DrawItems( const canvas_t *on, const spanqueue_t *q, int strip )
+{
+	const spanitem_t *end = &q->sorted[q->first[strip + 1]];
+
+	for( const spanitem_t *r = &q->sorted[q->first[strip]]; r < end; r++ )
+	{
+		if( r->count < 0 )
+		{
+			r = R_DrawTriangles( on, q, r, end, strip );
+			continue;
+		}
+
+		const spancmd_t *c = &q->cmds[r->cmd];
+		pixel_t *row = on->pixels + r_screenwidth * r->v;
+
+		if( c->style == SPAN_SKY )
+		{
+			R_SkyDepth( on->depth, r, 0, r->count );
+			R_DrawSkySpan( q, r, row );
+			continue;
+		}
+		if( R_OpaqueStyle( c->style ))
+			R_PlaneDepth( on->depth, c->ziorigin, c->zistepu, c->zistepv, r, 0, r->count );
+		R_DrawSurfaceSpan( c, r, row, on->depth );
+	}
+}
+
+/*
+==============
+R_DrawStrip
+
+A strip of the screen, by one core: the world, what is over it, and the pictures of the
+HUD if it is their turn already.
+
+What is drawn over reads what is there, and that comes from the memory: a tint over all of
+the screen took 7 ms on a Pi 5, as much as everything else together. So a strip that has
+much over it is drawn in the core's own cache, all of it, and goes to the picture when it is
+done, in one piece
+==============
+*/
+#define OVER_MUCH 4 // blocks
+
+static int R_Blocks( uint64_t bits )
+{
+	return __builtin_popcountll( bits );
+}
+
+// more: there will be more of the view over it
+static void R_DrawStrip( spanqueue_t *const *queue, int num, int strip, qboolean more, void (*pictures)( int top, int bottom, pixel_t *pixels ))
+{
+	const int first = strip << STRIP_SHIFT, last = Q_min( first + ( 1 << STRIP_SHIFT ), vid.height );
+	const spanqueue_t *q = num ? queue[0] : NULL; // (the second has no world)
+	const scanspans_t *w = q ? R_WorldBand( q, strip ) : NULL;
+	canvas_t on = { d_viewbuffer, d_pzbuffer };
+	uint64_t over = 0, depth = 0;
+	qboolean here;
+
+	for( int i = 0; i < num; i++ )
+		over |= R_OverStrip( queue[i], strip, &depth );
+	if( pictures )
+		over |= R_OverPictures( first, last, DEPTH_BLOCK );
+	plan.over[strip] |= over;
+
+	here = w && world.whole && !world.split && R_Blocks( over ) >= OVER_MUCH && R_WorldCovers( q, w, strip, last - first );
+	if( here )
+	{
+		on.pixels = own.pixels - first * r_screenwidth;
+		on.depth = own.depth - first * d_zwidth;
+		R_DrawWorldStrip( &on, q, w, strip, false );
+		R_WorldDepthPart( on.depth, strip, depth );
+	}
+	else
+	{
+		if( w )
+			R_DrawWorldStrip( &on, q, w, strip, true );
+
+		// (what is there already may have models in it)
+		R_WorldDepthPart( on.depth, strip, depth & ~world.known[strip] );
+		world.known[strip] |= depth;
+	}
+
+	for( int i = 0; i < num; i++ )
+		R_DrawItems( &on, queue[i], strip );
+	if( pictures )
+		pictures( first, last, on.pixels );
+	if( !here )
+		return;
+
+	R_StoreLine( d_viewbuffer + first * r_screenwidth, own.pixels, ( last - first ) * r_screenwidth );
+	if( more && depth )
+	{
+		// (brush models, for what is behind them)
+		const int from = __builtin_ctzll( depth ) * DEPTH_BLOCK, to = Q_min(( 64 - __builtin_clzll( depth )) * DEPTH_BLOCK, (int)d_zwidth );
+
+		for( int v = first; v < last; v++ )
+			memcpy( d_pzbuffer + v * d_zwidth + from, on.depth + v * d_zwidth + from, ( to - from ) * sizeof( short ));
+		world.known[strip] = depth;
+	}
+}
+
+static void R_LightSurfaces( spanqueue_t *q )
+{
+	int job;
 
 	while(( job = atomic_fetch_add( &q->nextjob, 1 )) < q->numjobs )
 	{
@@ -1478,38 +1655,31 @@ static void R_DrawStrips( void *arg )
 	}
 	while( atomic_load( &q->jobsdone ) < q->numjobs ) // (the others' last ones: some microseconds)
 		sched_yield();
+}
 
-	while(( strip = atomic_fetch_add( &q->next, 1 )) < numstrips )
+// the strips that are drawn as soon as the world is there
+static void R_DrawEarly( void *arg )
+{
+	spanqueue_t *q = arg;
+	int n;
+
+	R_LightSurfaces( q );
+	while(( n = atomic_fetch_add( &q->next, 1 )) < plan.early )
+		R_DrawStrip( &q, 1, plan.order[n], true, NULL );
+}
+
+// the others, with all that is over them, and what is over the early ones
+static void R_DrawRest( void *arg )
+{
+	int n;
+
+	for( int i = 0; i < plan.numview; i++ )
+		R_LightSurfaces( plan.view[i] );
+	while(( n = atomic_fetch_sub( &plan.next, 1 )) >= 0 ) // (those with most to do first)
 	{
-		const spanitem_t *end;
-		const int n = q->numworld ? ( strip - ( q->world[0]->first >> STRIP_SHIFT )) / q->worldstrips : 0;
+		const int done = n < plan.early; // of the first queue
 
-		if( n >= 0 && n < q->numworld )
-			R_DrawWorldStrip( q, q->world[n], strip );
-		R_WorldDepth( q, strip );
-
-		end = &q->sorted[q->first[strip + 1]];
-		for( const spanitem_t *r = &q->sorted[q->first[strip]]; r < end; r++ )
-		{
-			if( r->count < 0 )
-			{
-				r = R_DrawTriangles( q, r, end, strip );
-				continue;
-			}
-
-			const spancmd_t *c = &q->cmds[r->cmd];
-			pixel_t *row = d_viewbuffer + r_screenwidth * r->v;
-
-			if( c->style == SPAN_SKY )
-			{
-				R_SkyDepth( r, 0, r->count );
-				R_DrawSkySpan( q, r, row );
-				continue;
-			}
-			if( R_OpaqueStyle( c->style ))
-				R_PlaneDepth( c->ziorigin, c->zistepu, c->zistepv, r, 0, r->count );
-			R_DrawSurfaceSpan( c, r, row );
-		}
+		R_DrawStrip( &plan.view[done], plan.numview - done, plan.order[n], false, plan.pictures );
 	}
 }
 
@@ -1586,6 +1756,7 @@ void R_ShutdownSpans( void )
 
 unsigned int r_spanbatch = 1; // the number of the queue being filled
 EXPORT double r_drawing_seconds; // the main thread's in here, for the engine's account (slow_rpi.c)
+EXPORT double r_drawing_2d_seconds; // of these, while the HUD was drawn (R_DrawView)
 
 static void R_EmptyQueue( spanqueue_t *q )
 {
@@ -1622,12 +1793,9 @@ static void R_WaitHelpers( void )
 	pthread_mutex_unlock( &pool.lock );
 }
 
-// the helpers start on the queue being filled, and the other one is filled from now on
-static void R_StartSpans( void )
+// what is queued, by strip, each strip's in the order they came
+static void R_SortSpans( spanqueue_t *q )
 {
-	spanqueue_t *q = sq;
-
-	// sort by strip, each strip's in the order they came
 	int at[MAX_STRIPS], total = 0;
 
 	for( int i = 0; i < MAX_STRIPS; i++ )
@@ -1646,27 +1814,134 @@ static void R_StartSpans( void )
 	atomic_store( &q->nextjob, 0 );
 	atomic_store( &q->jobsdone, 0 );
 	q->batch = r_spanbatch++;
+}
 
-	R_WakeHelpers( R_DrawStrips, q );
+// in which order, and how many of them now. wait: more is to come over them
+static void R_PlanStrips( qboolean wait )
+{
+	int n = 0;
+
+	plan.numstrips = ( vid.height + ( 1 << STRIP_SHIFT ) - 1 ) >> STRIP_SHIFT;
+	plan.early = plan.numstrips;
+
+	// (few steps: those that are about the same stay in the order they have on the screen)
+	for( int much = 0; much <= 4; much++ )
+	{
+		if( much == 3 && wait ) // more than half of it, in the last frame
+			plan.early = n;
+		for( int strip = 0; strip < plan.numstrips; strip++ )
+		{
+			if( Q_min( R_Blocks( plan.over[strip] ) * DEPTH_BLOCK * 5 / r_screenwidth, 4 ) == much )
+				plan.order[n++] = strip;
+		}
+	}
+	memset( plan.over, 0, sizeof( plan.over ));
+}
+
+// the helpers start on the queue being filled, and the other one is filled from now on
+static void R_StartSpans( qboolean wait )
+{
+	spanqueue_t *q = sq;
+
+	R_SortSpans( q );
+	R_PlanStrips( wait && world.whole && !world.split );
+	R_WakeHelpers( R_DrawEarly, q );
 
 	running = q;
 	sq = &queues[q == &queues[0]];
 	R_EmptyQueue( sq );
 	if( world.open )
+	{
+		world.split = true;
 		R_AttachWorld( sq );
+	}
 }
 
-// help with it until it is done
+// help with it until it is done, all of it
 static void R_EndSpans( void )
 {
 	if( !running )
 		return;
 
-	R_DrawStrips( running );
+	R_DrawEarly( running );
 	R_WaitHelpers();
+	if( plan.early < plan.numstrips )
+	{
+		// (somebody needs it now, and not with all that comes over it)
+		atomic_store( &running->next, plan.early );
+		plan.early = plan.numstrips;
+		R_WakeHelpers( R_DrawEarly, running );
+		R_DrawEarly( running );
+		R_WaitHelpers();
+	}
+	R_PictureChanged();
 
 	R_EmptyQueue( running );
 	running = NULL;
+}
+
+/*
+==============
+R_HoldView
+
+The view is complete. What has something over it hasn't been drawn yet, and there is more
+to come: the HUD, and perhaps a tint over everything. With these it is drawn by R_DrawView
+==============
+*/
+void R_HoldView( void )
+{
+	if( running || sq->numqueued || sq->numjobs || sq->numworld )
+		plan.held = true;
+}
+
+qboolean R_ViewHeld( void )
+{
+	return plan.held;
+}
+
+qboolean R_DrawView( void (*pictures)( int top, int bottom, pixel_t *pixels ))
+{
+	if( !plan.held )
+		return false;
+	plan.held = false;
+
+	const double started = gEngfuncs.pfnTime();
+
+	plan.numview = 0;
+	plan.pictures = pictures;
+	if( running )
+	{
+		// no more of the early ones: what isn't begun gets all at once
+		const int begun = atomic_exchange( &running->next, MAX_STRIPS * 2 );
+
+		plan.view[plan.numview++] = running;
+		R_LightSurfaces( running );
+		R_WaitHelpers();
+		plan.early = Q_min( plan.early, begun );
+	}
+	else
+	{
+		R_PlanStrips( false );
+		plan.early = 0;
+	}
+	R_SortSpans( sq );
+	plan.view[plan.numview++] = sq;
+	atomic_store( &plan.next, plan.numstrips - 1 );
+
+	R_WakeHelpers( R_DrawRest, NULL );
+	R_DrawRest( NULL );
+	R_WaitHelpers();
+	R_PictureChanged();
+
+	for( int i = 0; i < plan.numview; i++ )
+		R_EmptyQueue( plan.view[i] );
+	running = NULL;
+
+	const double took = gEngfuncs.pfnTime() - started;
+
+	r_drawing_seconds += took;
+	r_drawing_2d_seconds += took;
+	return true;
 }
 
 // something else, by everybody at once: they share it out among themselves
@@ -1693,7 +1968,7 @@ void R_KickSpans( void )
 	const double started = gEngfuncs.pfnTime();
 
 	R_EndSpans();
-	R_StartSpans();
+	R_StartSpans( true );
 	r_drawing_seconds += gEngfuncs.pfnTime() - started;
 }
 
@@ -1716,7 +1991,7 @@ void R_FlushSpans( void )
 	R_EndSpans();
 	if( sq->numqueued || sq->numjobs || sq->numworld )
 	{
-		R_StartSpans();
+		R_StartSpans( false );
 		R_EndSpans();
 	}
 	r_drawing_seconds += gEngfuncs.pfnTime() - started;
@@ -1740,7 +2015,15 @@ void R_FinishSpans( unsigned int batch )
 void R_DiscardSpans( void )
 {
 	world.open = false;
-	R_EndSpans();
+	plan.held = false;
+	if( running )
+	{
+		R_DrawEarly( running );
+		R_WaitHelpers();
+		R_PictureChanged();
+		R_EmptyQueue( running );
+		running = NULL;
+	}
 	if( sq->numjobs ) // surfaces marked as lit, but they aren't
 		D_FlushCaches();
 	R_EmptyQueue( sq );
@@ -1844,6 +2127,7 @@ void R_StartWorld( scanspans_t *const *out, int numbands, int stripseach, int nu
 	for( int i = 0; i < world.numbands; i++ )
 		world.bands[i] = out[i];
 	world.open = true;
+	world.split = false;
 
 	while( world.maxdepths < numsurfs )
 		world.depths = R_Grow( world.depths, &world.maxdepths, 2048, sizeof( *world.depths ));
@@ -1869,6 +2153,12 @@ void R_SetWorldSurface( int num, int cmd )
 void R_EndWorld( void )
 {
 	world.open = false;
+}
+
+// no pixel of the screen will be as it was (R_SetupFrameQ)
+void R_WholeWorld( qboolean whole )
+{
+	world.whole = whole;
 }
 
 
@@ -1947,7 +2237,9 @@ void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalver
 
 	if( vid.is2d )
 	{
-		R_DrawTriangleLines( t, 0, vid.height );
+		const canvas_t on = { d_viewbuffer, d_pzbuffer };
+
+		R_DrawTriangleLines( &on, t, 0, vid.height );
 		return;
 	}
 

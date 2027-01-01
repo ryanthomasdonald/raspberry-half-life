@@ -23,7 +23,7 @@ and [Raspberry Quake](https://github.com/ryanthomasdonald/raspberry-quake).
 > FPS in the chapters tried so far, the resonance cascade included; what is left are
 > single slow frames, when it saves and loads. On a PC build of the same code every
 > campaign map loads and renders, and saves (including ones made by Half-Life on a
-> PC) load. The campaign is still to be played through on a Pi. The **Pi 5** has its
+> PC and by Steam's) load. The campaign is still to be played through on a Pi. The **Pi 5** has its
 > own image, which runs too.
 
 ## Quick start
@@ -59,9 +59,13 @@ modes**, and the picture is scaled to the screen, as large as fits.
 
 | Resolution | Shape | |
 |---|---|---|
-| 320x240 ... 1280x960 | 4:3 | 800x600 is an exact 2x on 1920x1200, and the default on other screens |
-| 640x360, 960x540, 1280x720 | 16:9 | **960x540** is the default on 1920x1080: an exact 2x, filling it |
-| 640x400, 960x600, 1280x800 | 16:10 | **960x600** is the default on 1920x1200: an exact 2x, filling it |
+| 320x240 ... 1600x1200 | 4:3 | 800x600 is an exact 2x on 1920x1200, and the default on other screens |
+| 640x360, 960x540, 1280x720, 1600x900, 1920x1080 | 16:9 | **960x540** is the default on 1920x1080: an exact 2x, filling it |
+| 640x400, 960x600, 1280x800, 1600x1000, 1920x1200 | 16:10 | **960x600** is the default on 1920x1200: an exact 2x, filling it |
+
+Of the wide ones the menu has those in your screen's shape. The largest are for the
+Pi 5, which plays at 1920x1200; a Pi 4 is at home up to 1280x800. A 4K screen runs at
+1080p.
 
 ## Settings: `rhl.env`
 

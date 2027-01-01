@@ -272,6 +272,16 @@ upload texture into video memory
 */
 static qboolean GL_UploadTexture( image_t *tex, rgbdata_t *pic )
 {
+	r_texturechanges++;
+	if( R_ViewHeld( ) && tex && tex->pixels[0] )
+		R_FinishPictures(); // (it may be in the view)
+	if( tex && tex->trim )
+	{
+		R_FinishPictures(); // (it may be in the queue)
+		Mem_Free( tex->trim );
+		tex->trim = NULL;
+	}
+
 	byte     *data;
 	qboolean normalMap = false;
 
@@ -515,6 +525,12 @@ static void GL_DeleteTexture( image_t *tex )
 	if( tex->lit )
 		Mem_Free( tex->lit );
 	R_FreeSmallPicture( tex );
+	if( tex->trim )
+	{
+		R_FinishPictures();
+		Mem_Free( tex->trim );
+	}
+	r_texturechanges++;
 
 	memset( tex, 0, sizeof( *tex ));
 }

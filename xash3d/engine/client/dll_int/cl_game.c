@@ -402,6 +402,50 @@ static HSPRITE pfnSPR_Sharp( const char *name )
 	return spr ? spr : -1;
 }
 
+// the train's controls and the like, which aren't in a list
+static struct { char name[64], sharp[64]; HSPRITE sprite; } spr_whole[8];
+
+// The sharp one, loaded when it is first needed. A sprite is known by its place, and
+// after a level change something else could be there: the first new weapon's pictures were
+// drawn for the digits
+static const model_t *SPR_GetSharp( HSPRITE *sprite, const char *name )
+{
+	if( *sprite > 0 && Q_stricmp( clgame.sprites[*sprite - 1].name, name ))
+		*sprite = 0;
+	if( !*sprite )
+		*sprite = pfnSPR_Sharp( name );
+	return CL_GetSpritePointer( *sprite );
+}
+
+/*
+====================
+SPR_KeepSharp
+
+A new level: the game says again which sprites it wants, and the others are let go. It
+doesn't know of these. And those that weren't needed yet are loaded now, not when the health
+first has a 9 in it
+====================
+*/
+static void SPR_KeepOne( HSPRITE sprite, const char *name )
+{
+	if( sprite > 0 && clgame.sprites[sprite - 1].needload == NL_FREE_UNUSED && !Q_stricmp( clgame.sprites[sprite - 1].name, name ))
+		clgame.sprites[sprite - 1].needload = NL_PRESENT;
+}
+
+void SPR_KeepSharp( void )
+{
+	const qboolean enlarged = refState.height > clgame.scrInfo.iHeight; // (or they aren't used)
+
+	for( int i = 0; i < num_sharp; i++ )
+	{
+		SPR_KeepOne( spr_sharp[i].sprite, spr_sharp[i].sharp );
+		if( enlarged )
+			SPR_GetSharp( &spr_sharp[i].sprite, spr_sharp[i].sharp );
+	}
+	for( int i = 0; i < ARRAYSIZE( spr_whole ); i++ )
+		SPR_KeepOne( spr_whole[i].sprite, spr_whole[i].sharp );
+}
+
 // rc: the part of the old sprite. Turned into that of the sharp one
 static const model_t *SPR_FindSharp( const model_t *sprite, wrect_t *rc, int width, int height )
 {
@@ -419,10 +463,7 @@ static const model_t *SPR_FindSharp( const model_t *sprite, wrect_t *rc, int wid
 			|| Q_stricmp( s->name, sprite->name ))
 			continue;
 
-		if( !s->sprite )
-			s->sprite = pfnSPR_Sharp( s->sharp );
-
-		const model_t *mod = CL_GetSpritePointer( s->sprite );
+		const model_t *mod = SPR_GetSharp( &s->sprite, s->sharp );
 
 		if( !mod )
 			return NULL;
@@ -437,22 +478,18 @@ static const model_t *SPR_FindSharp( const model_t *sprite, wrect_t *rc, int wid
 	// those that aren't in a list, and drawn whole: pain, the train's controls
 	if( !Q_strnicmp( sprite->name, "sprites/640_", 12 ) && rc->left == 0 && rc->top == 0 && rc->right == width && rc->bottom == height )
 	{
-		static struct { char name[64]; HSPRITE sprite; } whole[8];
 		int i;
 
-		for( i = 0; i < ARRAYSIZE( whole ) && whole[i].name[0] && Q_stricmp( whole[i].name, sprite->name ); i++ );
-		if( i == ARRAYSIZE( whole ))
+		for( i = 0; i < ARRAYSIZE( spr_whole ) && spr_whole[i].name[0] && Q_stricmp( spr_whole[i].name, sprite->name ); i++ );
+		if( i == ARRAYSIZE( spr_whole ))
 			return NULL;
-		if( !whole[i].name[0] )
+		if( !spr_whole[i].name[0] )
 		{
-			char name[64];
-
-			Q_strncpy( whole[i].name, sprite->name, sizeof( whole[i].name ));
-			Q_snprintf( name, sizeof( name ), "sprites/1280_%s", sprite->name + 12 );
-			whole[i].sprite = pfnSPR_Sharp( name );
+			Q_strncpy( spr_whole[i].name, sprite->name, sizeof( spr_whole[i].name ));
+			Q_snprintf( spr_whole[i].sharp, sizeof( spr_whole[i].sharp ), "sprites/1280_%s", sprite->name + 12 );
 		}
 
-		const model_t *mod = CL_GetSpritePointer( whole[i].sprite );
+		const model_t *mod = SPR_GetSharp( &spr_whole[i].sprite, spr_whole[i].sharp );
 		int w, h;
 
 		if( !mod )
@@ -1343,6 +1380,95 @@ static void Mod_LoadMapSprite( model_t *mod, const void *buffer, size_t size, qb
 }
 
 /*
+====================
+SPR_AlignDigits
+
+Each of the HUD's digits has a box of the same size, but they don't stand in them alike:
+the 7 is too far to the right, the 0 and the 5 to the left, and in all sizes but the smallest
+the 3 and the 7 are a row lower than the rest. Now they are in the middle of their boxes, and
+on one line. (All boxes stay the same, or a number would jump sideways as it changes)
+====================
+*/
+static void SPR_AlignDigits( const char *name, byte *buf, size_t size )
+{
+	static const struct { const char *name; int pitch, w, h, row; } sheets[] =
+	{
+	{ "sprites/320hud2.spr", 12, 12, 16, 0 }, // (all ten in one picture; its boxes have the free column on the right)
+	{ "sprites/640hud7.spr", 24, 20, 24, 1 },
+	{ "sprites/1280/hud_number_", 0, 40, 48, 2 },
+	{ "sprites/2560/hud_number_", 0, 60, 72, 3 },
+	};
+	const dsprite_hl_t *head = (const dsprite_hl_t *)buf;
+	const size_t palette = sizeof( *head ) + sizeof( short ), first = palette + 256 * 3 + sizeof( int ); // (the frame's type)
+	dspriteframe_t frame;
+	short colors;
+	int set, digit = 0, last = 9;
+
+	for( set = 0; set < ARRAYSIZE( sheets ) && Q_strnicmp( name, sheets[set].name, Q_strlen( sheets[set].name )); set++ );
+	if( set == ARRAYSIZE( sheets ) || size < first + sizeof( frame ) || head->ident != IDSPRITEHEADER || head->version != SPRITE_VERSION_HL )
+		return;
+
+	const int w = sheets[set].w, h = sheets[set].h;
+
+	if( !sheets[set].pitch )
+	{
+		const char *end = name + Q_strlen( sheets[set].name );
+
+		if( end[0] < '0' || end[0] > '9' || Q_stricmp( end + 1, ".spr" ))
+			return;
+		digit = last = end[0] - '0';
+	}
+
+	memcpy( &colors, buf + sizeof( *head ), sizeof( colors ));
+	memcpy( &frame, buf + first, sizeof( frame ));
+	if( colors != 256 || frame.width < ( last - digit ) * sheets[set].pitch + w || frame.height < h || frame.width > 4096 || frame.height > 4096
+		|| size < first + sizeof( frame ) + (size_t)frame.width * frame.height )
+		return;
+
+	for( ; digit <= last; digit++ )
+	{
+		byte *cell = buf + first + sizeof( frame ) + digit * sheets[set].pitch * ( sheets[set].pitch != 0 );
+		byte old[60 * 72];
+		int  left = w, right = -1, top = h, black = -1; // where it is; faint edges don't count sideways
+
+		for( int y = 0; y < h; y++ )
+		{
+			for( int x = 0; x < w; x++ )
+			{
+				const int   index = old[y * w + x] = cell[y * frame.width + x];
+				const byte *rgb = buf + palette + index * 3;
+				const int   light = Q_max( rgb[0], Q_max( rgb[1], rgb[2] ));
+
+				if( light == 0 )
+					black = index;
+				else top = Q_min( top, y );
+				if( light >= 96 )
+				{
+					left = Q_min( left, x );
+					right = Q_max( right, x );
+				}
+			}
+		}
+		if( right < 0 || black < 0 )
+			continue;
+
+		// (half a pixel stays as it is)
+		const int over = ( w - ( w == 12 ? 2 : 1 )) - ( left + right ), aside = over / 2;
+		const int up = ( digit == 3 || digit == 7 ) && top >= sheets[set].row ? sheets[set].row : 0;
+
+		for( int y = 0; y < h; y++ )
+		{
+			for( int x = 0; x < w; x++ )
+			{
+				const int fx = x - aside, fy = y + up;
+
+				cell[y * frame.width + x] = fx >= 0 && fx < w && fy < h ? old[fy * w + fx] : black;
+			}
+		}
+	}
+}
+
+/*
 =============
 CL_LoadHudSprite
 
@@ -1387,6 +1513,7 @@ static qboolean CL_LoadHudSprite( const char *szSpriteName, model_t *m_pSprite, 
 		Mod_LoadMapSprite( m_pSprite, buf, size, &loaded );
 	else
 	{
+		SPR_AlignDigits( szSpriteName, buf, size );
 		Mod_LoadSpriteModel( m_pSprite, buf, size, &loaded );
 		ref.dllFuncs.Mod_ProcessRenderData( m_pSprite, true, buf, size );
 	}

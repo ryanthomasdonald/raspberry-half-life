@@ -89,7 +89,7 @@ void D_ViewChanged( void )
 	*/
 	if( !FBitSet( RI.rvp.flags, RF_DRAW_WORLD ))
 	{
-		memset( d_pzbuffer, 0xff, vid.width * vid.height * sizeof( d_pzbuffer[0] ));
+		memset( d_pzbuffer, 0x80, vid.width * vid.height * sizeof( d_pzbuffer[0] ));
 		R_NoWorldDepth();
 	}
 
@@ -302,8 +302,13 @@ void R_SetupFrameQ( void )
 	{
 		R_FinishPictures(); // (none, as a rule)
 		vid.stale = false;
+		R_WholeWorld( true );
 	}
-	else R_KeepPicture();
+	else
+	{
+		R_KeepPicture();
+		R_WholeWorld( false );
+	}
 
 	d_viewbuffer = (void *)vid.buffer;
 	r_screenwidth = vid.rowbytes;

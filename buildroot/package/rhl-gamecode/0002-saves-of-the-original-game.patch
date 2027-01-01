@@ -1,0 +1,245 @@
+Saves of the original game: what can be broken, and the chargers on the walls
+
+The original game saves these with a part less than this code does, and this code stopped
+reading a thing where something was missing. So of a save from Steam all crates, barrels and
+rocks were made of glass, with nothing in them, and the chargers were empty.
+
+A part that is missing doesn't stop it any more. And what is made of glass is looked up in
+the map: saves that went through here since then have lost the rest for good.
+
+--- a/dlls/func_break.cpp
++++ b/dlls/func_break.cpp
+@@ -140,7 +140,141 @@
+ 	// Explosion magnitude is stored in pev->impulse
+ };
+ 
+-IMPLEMENT_SAVERESTORE( CBreakable, CBaseDelay )
++int CBreakable::Save( CSave &save )
++{
++	if( !CBaseDelay::Save( save ) )
++		return 0;
++	return save.WriteFields( "CBreakable", this, m_SaveData, ARRAYSIZE( m_SaveData ) );
++}
++
++int CBreakable::Restore( CRestore &restore )
++{
++	const int delay = CBaseDelay::Restore( restore );
++	const int all = restore.ReadFields( "CBreakable", this, m_SaveData, ARRAYSIZE( m_SaveData ) );
++
++	if( !delay || !all || m_Material == matGlass )
++		RestoreFromMap();
++	return all;
++}
++
++//
++// What it is made of, and what is in it, never changes: the map knows. Saves of the
++// original game that were loaded and saved again with nothing of it (see saverestore.h) are
++// whole again like this.
++//
++// The map's text, and where in it the things that can be broken are, by their model's number
++//
++#define MAX_MAP_BREAKABLES	4096
++
++static char		*g_pszMapText;
++static char		g_szMapTextOf[64];
++static const char	*g_rgpszBreakables[MAX_MAP_BREAKABLES];
++
++// the next "word", or NULL at the end of the thing it belongs to
++static const char *MapWord( const char *p, char *word, int size )
++{
++	int i = 0;
++
++	while( *p && *p != '"' && *p != '}' )
++		p++;
++	if( *p != '"' )
++		return NULL;
++	for( p++; *p && *p != '"'; p++ )
++	{
++		if( i < size - 1 )
++			word[i++] = *p;
++	}
++	word[i] = '\0';
++	return *p ? p + 1 : NULL;
++}
++
++static void LoadMapText( void )
++{
++	char path[96];
++	int length = 0;
++
++	if( g_pszMapText && FStrEq( g_szMapTextOf, STRING( gpGlobals->mapname ) ) )
++		return;
++
++	free( g_pszMapText );
++	g_pszMapText = NULL;
++	memset( g_rgpszBreakables, 0, sizeof( g_rgpszBreakables ) );
++	strncpy( g_szMapTextOf, STRING( gpGlobals->mapname ), sizeof( g_szMapTextOf ) - 1 );
++	sprintf( path, "maps/%s.bsp", g_szMapTextOf );
++
++	byte *file = LOAD_FILE_FOR_ME( path, &length );
++
++	if( file && length >= 20 )
++	{
++		int parts[4];	// where the first two begin, and how long they are. (Blue Shift has the text second)
++
++		memcpy( parts, file + 4, sizeof( parts ) );
++		for( int i = 0; i < 4 && !g_pszMapText; i += 2 )
++		{
++			if( parts[i] < 0 || parts[i + 1] <= 0 || parts[i] > length - parts[i + 1] || file[parts[i]] != '{' )
++				continue;
++			g_pszMapText = (char *)malloc( parts[i + 1] + 1 );
++			if( !g_pszMapText )
++				break;
++			memcpy( g_pszMapText, file + parts[i], parts[i + 1] );
++			g_pszMapText[parts[i + 1]] = '\0';
++		}
++	}
++	if( file )
++		FREE_FILE( file );
++	if( !g_pszMapText )
++		g_pszMapText = (char *)calloc( 1, 1 );	// (not again for each)
++	if( !g_pszMapText )
++		return;
++
++	for( const char *p = strchr( g_pszMapText, '{' ); p; p = strchr( p, '{' ) )
++	{
++		const char *thing = ++p, *next;
++		char key[64], value[256];
++		int model = 0;
++		BOOL breakable = FALSE;
++
++		while( ( next = MapWord( p, key, sizeof( key ) ) ) && ( next = MapWord( next, value, sizeof( value ) ) ) )
++		{
++			p = next;
++			if( FStrEq( key, "model" ) && value[0] == '*' )
++				model = atoi( value + 1 );
++			else if( FStrEq( key, "classname" ) )
++				breakable = FStrEq( value, "func_breakable" ) || FStrEq( value, "func_pushable" );
++		}
++		if( breakable && model > 0 && model < MAX_MAP_BREAKABLES )
++			g_rgpszBreakables[model] = thing;
++	}
++}
++
++void CBreakable::RestoreFromMap( void )
++{
++	const char *model = STRING( pev->model );
++	char key[64], value[256];
++
++	if( model[0] != '*' )
++		return;
++	LoadMapText();
++
++	const int number = atoi( model + 1 );
++	const char *p = number > 0 && number < MAX_MAP_BREAKABLES ? g_rgpszBreakables[number] : NULL;
++
++	while( p && ( p = MapWord( p, key, sizeof( key ) ) ) && ( p = MapWord( p, value, sizeof( value ) ) ) )
++	{
++		// (of CBaseDelay's only what isn't there: the original game doesn't save them)
++		if( FStrEq( key, "material" ) || FStrEq( key, "explosion" ) || FStrEq( key, "gibmodel" ) || FStrEq( key, "spawnobject" )
++			|| ( FStrEq( key, "delay" ) && !m_flDelay ) || ( FStrEq( key, "killtarget" ) && !m_iszKillTarget ) )
++		{
++			KeyValueData kvd;
++
++			kvd.szClassName = STRING( pev->classname );
++			kvd.szKeyName = key;
++			kvd.szValue = value;
++			kvd.fHandled = FALSE;
++			CBreakable::KeyValue( &kvd );
++		}
++	}
++}
+ 
+ void CBreakable::Spawn( void )
+ {
+--- a/dlls/func_break.h
++++ b/dlls/func_break.h
+@@ -63,6 +63,7 @@
+ 	virtual int ObjectCaps( void ) { return ( CBaseEntity::ObjectCaps() & ~FCAP_ACROSS_TRANSITION ); }
+ 	virtual int Save( CSave &save );
+ 	virtual int Restore( CRestore &restore );
++	void RestoreFromMap( void );
+ 
+ 	inline BOOL Explodable( void ) { return ExplosionMagnitude() > 0; }
+ 	inline int ExplosionMagnitude( void ) { return pev->impulse; }
+--- a/dlls/h_battery.cpp
++++ b/dlls/h_battery.cpp
+@@ -60,7 +60,25 @@
+ 	DEFINE_FIELD( CRecharge, m_flSoundTime, FIELD_TIME ),
+ };
+ 
+-IMPLEMENT_SAVERESTORE( CRecharge, CBaseToggle )
++int CRecharge::Save( CSave &save )
++{
++	if( !CBaseToggle::Save( save ) )
++		return 0;
++	return save.WriteFields( "CRecharge", this, m_SaveData, ARRAYSIZE( m_SaveData ) );
++}
++
++int CRecharge::Restore( CRestore &restore )
++{
++	CBaseToggle::Restore( restore );
++
++	const int all = restore.ReadFields( "CRecharge", this, m_SaveData, ARRAYSIZE( m_SaveData ) );
++
++	// nothing in it, but it doesn't look empty: what was in it got lost on the way
++	// from the original game (see saverestore.h)
++	if( m_iJuice <= 0 && pev->frame == 0 )
++		m_iJuice = (int)gSkillData.suitchargerCapacity;
++	return all;
++}
+ 
+ LINK_ENTITY_TO_CLASS( func_recharge, CRecharge )
+ 
+--- a/dlls/healthkit.cpp
++++ b/dlls/healthkit.cpp
+@@ -127,7 +127,25 @@
+ 	DEFINE_FIELD( CWallHealth, m_flSoundTime, FIELD_TIME ),
+ };
+ 
+-IMPLEMENT_SAVERESTORE( CWallHealth, CBaseToggle )
++int CWallHealth::Save( CSave &save )
++{
++	if( !CBaseToggle::Save( save ) )
++		return 0;
++	return save.WriteFields( "CWallHealth", this, m_SaveData, ARRAYSIZE( m_SaveData ) );
++}
++
++int CWallHealth::Restore( CRestore &restore )
++{
++	CBaseToggle::Restore( restore );
++
++	const int all = restore.ReadFields( "CWallHealth", this, m_SaveData, ARRAYSIZE( m_SaveData ) );
++
++	// nothing in it, but it doesn't look empty: what was in it got lost on the way
++	// from the original game (see saverestore.h)
++	if( m_iJuice <= 0 && pev->frame == 0 )
++		m_iJuice = (int)gSkillData.healthchargerCapacity;
++	return all;
++}
+ 
+ LINK_ENTITY_TO_CLASS( func_healthcharger, CWallHealth )
+ 
+--- a/dlls/saverestore.h
++++ b/dlls/saverestore.h
+@@ -115,6 +115,10 @@
+ 
+ //#define ARRAYSIZE(p)		(sizeof(p)/sizeof(p[0]))
+ 
++// Restore: a part that isn't there is no reason to stop. The original game has no part
++// of CBaseDelay's for what can be broken and for the chargers on the walls. Of its saves they
++// got nothing at all: everything was glass, and the chargers were empty. (ReadFields only
++// takes what has the right name, and else leaves it for the next)
+ #define IMPLEMENT_SAVERESTORE(derivedClass,baseClass) \
+ 	int derivedClass::Save( CSave &save )\
+ 	{\
+@@ -124,8 +128,7 @@
+ 	}\
+ 	int derivedClass::Restore( CRestore &restore )\
+ 	{\
+-		if ( !baseClass::Restore(restore) )\
+-			return 0;\
++		baseClass::Restore(restore);\
+ 		return restore.ReadFields( #derivedClass, this, m_SaveData, ARRAYSIZE(m_SaveData) );\
+ 	}
+ 

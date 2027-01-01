@@ -423,6 +423,7 @@ static qboolean R_AllocScreen( void )
 		free( vid.buffer );
 	vid.buffer = NULL;
 	vid.stale = false;
+	R_ForgetKept();
 
 	// (only our own platform's buffers can be read as fast as they are written)
 	swblit.direct = false;
@@ -457,6 +458,7 @@ void R_KeepPicture( void )
 
 	vid.stale = false;
 	memcpy( vid.buffer, vid.last, vid.width * vid.height * sizeof( pixel_t ));
+	R_PictureChanged();
 }
 
 void R_BlitScreen( void )

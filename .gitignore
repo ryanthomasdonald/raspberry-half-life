@@ -24,6 +24,7 @@
 *.img.xz
 *.o
 *.d
+!init.d/
 .lock-waf*
 .waf3-*/
 __pycache__/

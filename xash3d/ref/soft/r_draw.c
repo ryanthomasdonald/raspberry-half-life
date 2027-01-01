@@ -62,6 +62,10 @@ typedef struct
 	int           rendermode;
 	pixel_t       color;
 	byte          alpha;
+	const short   (*trim)[2]; // see R_TrimPicture. NULL: draw all of it
+	int           s1, sw;     // the texels of a row, for that
+	uint64_t      made;       // from what, if texels is only for this time (R_ScaledOnce)
+	uint64_t      key;        // what will be seen of it (R_StripKey)
 } picture_t;
 
 #define MAX_PICTURES 2048
@@ -143,23 +147,22 @@ static inline __attribute__(( always_inline )) void R_RowStyle( pixel_t *dest, c
 	}
 }
 
-static void R_DrawRow( pixel_t *dest, const pixel_t *source, const picture_t *pic )
+static void R_DrawRow( pixel_t *dest, const pixel_t *source, const picture_t *pic, uint first, int count )
 {
 	const uint     fstep = pic->fstep;
 	const qboolean transparent = pic->transparent;
-	int            count = pic->w;
 	const uint     opaque = transparent ? 0 : PIXEL_OPAQUE;
 	const qboolean tinted = pic->color != COLOR_WHITE;
 	pixel_t        row[ROW_PIXELS];
 
 	if( fstep != 0x10000 && !tinted && !transparent && pic->alpha == 255 && pic->rendermode != kRenderTransAdd && pic->rendermode != kRenderScreenFadeModulate )
 	{
-		for( uint u = 0, f = 0; u < count; u++, f += fstep )
+		for( uint u = 0, f = first * fstep; u < count; u++, f += fstep )
 			dest[u] = source[f >> 16] | PIXEL_OPAQUE;
 		return;
 	}
 
-	for( uint f = 0; count > 0; )
+	for( uint f = first * fstep; count > 0; )
 	{
 		const int     n = Q_min( count, ROW_PIXELS );
 		const pixel_t *src = row;
@@ -312,6 +315,103 @@ static void R_ScaleTexels( pixel_t *dst, int w, int h, const pixel_t *src, int p
 
 /*
 =============
+R_EnlargeTexels
+
+The menu's buttons are 156 pixels wide, and 389 on a screen of 1920x1200. R_ScaleTexels
+keeps texels sharp, which looks like steps there. This is for pictures that get larger: a
+smooth curve through the four texels around each pixel, both ways (Catmull and Rom's: a
+little crisper than the display chip's). Texels beyond the picture's part are those at its
+edge: next to it is another button
+=============
+*/
+typedef float float4 __attribute__(( vector_size( 16 )));
+
+// the four weights of a place, 0 to 1 of the way from the second texel to the third
+static float4 R_Weights( float f )
+{
+	const float b = 0.0f, c = 0.5f;
+	float4      w;
+
+	for( int i = 0; i < 4; i++ )
+	{
+		const float x = fabsf( f + 1 - i );
+
+		if( x < 1 )
+			w[i] = (( 12 - 9 * b - 6 * c ) * x * x * x + ( -18 + 12 * b + 6 * c ) * x * x + ( 6 - 2 * b )) / 6;
+		else if( x < 2 )
+			w[i] = (( -b - 6 * c ) * x * x * x + ( 6 * b + 30 * c ) * x * x + ( -12 * b - 48 * c ) * x + ( 8 * b + 24 * c )) / 6;
+		else w[i] = 0;
+	}
+	return w;
+}
+
+static inline float4 R_Float4( pixel_t p, qboolean alpha )
+{
+	const float a = PIXEL_A( p );
+	float4      f = { PIXEL_R( p ), PIXEL_G( p ), PIXEL_B( p ), 255.0f };
+
+	return alpha ? f * ( a / 255.0f ) : f; // (what can't be seen has no colour)
+}
+
+static void R_EnlargeTexels( pixel_t *dst, int w, int h, const pixel_t *src, int pitch, int sw, int th, const qboolean alpha )
+{
+	static float4 column[MAX_SCALED], weights[MAX_SCALED];
+	static short  from[MAX_SCALED];
+
+	for( int x = 0; x < w; x++ )
+	{
+		const float u = ( x + 0.5f ) * sw / w - 0.5f, whole = floorf( u );
+
+		from[x] = whole;
+		weights[x] = R_Weights( u - whole );
+	}
+
+	for( int y = 0; y < h; y++ )
+	{
+		// first down, all columns at once
+		const float  v = ( y + 0.5f ) * th / h - 0.5f, whole = floorf( v );
+		const float4 down = R_Weights( v - whole );
+
+		for( int i = 0; i < 4; i++ )
+		{
+			const pixel_t *row = src + bound( 0, (int)whole - 1 + i, th - 1 ) * pitch;
+
+			for( int x = 0; x < sw; x++ )
+				column[x] = ( i ? column[x] : (float4){ 0 } ) + R_Float4( row[x], alpha ) * down[i];
+		}
+
+		// then across
+		for( int x = 0; x < w; x++ )
+		{
+			float4 sum = { 0 };
+
+			for( int i = 0; i < 4; i++ )
+				sum += column[bound( 0, from[x] - 1 + i, sw - 1 )] * weights[x][i];
+
+			const float a = bound( 0.0f, sum[3], 255.0f );
+			uint        rgb[3];
+
+			if( a < 0.5f )
+			{
+				*dst++ = 0;
+				continue;
+			}
+			for( int i = 0; i < 3; i++ )
+				rgb[i] = bound( 0.0f, sum[i] * ( alpha ? 255.0f / a : 1.0f ), 255.0f ) + 0.5f;
+			*dst++ = PIXEL_RGB( rgb[0], rgb[1], rgb[2] ) | (uint)( alpha ? a + 0.5f : 255.0f ) << 24;
+		}
+	}
+}
+
+static void R_ResizeTexels( pixel_t *dst, int w, int h, const pixel_t *src, int pitch, int sw, int th, const qboolean alpha )
+{
+	if( w >= sw && h >= th )
+		R_EnlargeTexels( dst, w, h, src, pitch, sw, th, alpha );
+	else R_ScaleTexels( dst, w, h, src, pitch, sw, th, alpha );
+}
+
+/*
+=============
 R_SmallPicture
 
 The menu's background is 2560 pixels wide, in 77 pieces. To draw it at 960 all of it
@@ -376,7 +476,7 @@ static const pixel_t *R_SmallPicture( image_t *pic, int w, int h, int s1, int t1
 	r_smalltexels += Q_max( sw * th, w * h );
 
 	s->pixels = Mem_Malloc( r_temppool, w * h * sizeof( pixel_t ));
-	R_ScaleTexels( s->pixels, w, h, pic->pixels[0] + t1 * pic->width + s1, pic->width, sw, th, false );
+	R_ResizeTexels( s->pixels, w, h, pic->pixels[0] + t1 * pic->width + s1, pic->width, sw, th, false );
 	return s->pixels;
 }
 
@@ -388,7 +488,7 @@ The other small ones, and those with alpha (text): made for this one time. (Not 
 menu's background, while it waits for its turn above: that is five million texels)
 =============
 */
-#define SCALED_ONCE   16384 // pixels, at most
+#define SCALED_ONCE   32768 // pixels, at most (a button is 389x64 on 1920x1200)
 #define SCALED_PIXELS ( 16 * SCALED_ONCE )
 
 static pixel_t scaled[SCALED_PIXELS];
@@ -406,7 +506,7 @@ static const pixel_t *R_ScaledOnce( int w, int h, const pixel_t *src, int pitch,
 	pixel_t *dst = scaled + numscaled;
 
 	numscaled += w * h;
-	R_ScaleTexels( dst, w, h, src, pitch, sw, th, alpha );
+	R_ResizeTexels( dst, w, h, src, pitch, sw, th, alpha );
 	return dst;
 }
 
@@ -459,24 +559,72 @@ static inline __attribute__(( always_inline )) void R_FillRow( pixel_t *dest, in
 
 /*
 =============
-R_DrawPicture
+R_TrimPicture
 
-The lines from top to bottom of one
+The menu's glowing letters are half a screen of pixels, nearly all of them transparent.
+Where the others begin and end, in each row
 =============
 */
-static void R_DrawPicture( const picture_t *pic, int top, int bottom )
+static const short ( *R_TrimPicture( image_t *pic ))[2]
+{
+	if( !pic->trim && pic->alpha_pixels && pic->width < 32768 )
+	{
+		pic->trim = Mem_Malloc( r_temppool, pic->height * sizeof( *pic->trim ));
+		for( int y = 0; y < pic->height; y++ )
+		{
+			const pixel_t *row = pic->alpha_pixels + y * pic->width;
+			int           first = 0, end = pic->width;
+
+			while( end > 0 && PIXEL_A( row[end - 1] ) == 0 )
+				end--;
+			while( first < end && PIXEL_A( row[first] ) == 0 )
+				first++;
+			pic->trim[y][0] = first;
+			pic->trim[y][1] = end;
+		}
+	}
+	return (const short (*)[2])pic->trim;
+}
+
+/*
+=============
+R_DrawPicture
+
+The lines from top to bottom of one. pixels: where the screen's first line is, or would be
+=============
+*/
+static void R_DrawPicture( const picture_t *pic, int top, int bottom, pixel_t *pixels )
 {
 	top = Q_max( top, pic->y );
 	bottom = Q_min( bottom, pic->y + pic->h );
 
 	for( int y = top; y < bottom; y++ )
 	{
-		pixel_t *dest = vid.buffer + y * vid.rowbytes + pic->x;
+		pixel_t *dest = pixels + y * vid.rowbytes + pic->x;
 
 		if( pic->kind == PIC_KEEP )
 			memcpy( dest, pic->last + y * vid.rowbytes, pic->w * sizeof( *dest ));
 		else if( pic->kind == PIC_PICTURE )
-			R_DrawRow( dest, pic->texels + ( pic->skip + y - pic->y ) * pic->th / pic->ph * pic->pitch, pic );
+		{
+			const int row = ( pic->skip + y - pic->y ) * pic->th / pic->ph;
+			int       first = 0, end = pic->w;
+
+			if( pic->trim )
+			{
+				// pixel u shows texel u * fstep >> 16
+				const int a = pic->trim[row][0] - pic->s1, b = pic->trim[row][1] - pic->s1;
+
+				if( a >= pic->sw || b <= 0 )
+					continue;
+				if( a > 0 )
+					first = (((uint64_t)a << 16 ) + pic->fstep - 1 ) / pic->fstep;
+				if( b < pic->sw )
+					end = Q_min( end, (int)(((( uint64_t )b << 16 ) + pic->fstep - 1 ) / pic->fstep ));
+				if( first >= end )
+					continue;
+			}
+			R_DrawRow( dest + first, pic->texels + row * pic->pitch, pic, first, end - first );
+		}
 		else if( pic->rendermode == kRenderScreenFadeModulate )
 			R_FillRow( dest, pic->w, pic->color, 255, ROW_MODULATE );
 		else if( pic->rendermode == kRenderTransAdd ) // (alpha is in the colour already: see _TriColor4f)
@@ -487,27 +635,152 @@ static void R_DrawPicture( const picture_t *pic, int top, int bottom )
 	}
 }
 
-// the menu's background comes in tiles, from the left: do the pictures from first on cover
-// these lines, before any is seen through?
-static qboolean R_StripCovered( int first, int top, int bottom )
+/*
+=============
+R_StripKey
+
+A menu hardly changes, and was drawn anew for every frame, all of the screen. But the
+display has three buffers, which take turns, and what was drawn in one is still there when
+its turn comes again. So each strip has a number for all that is drawn in it, and is left
+alone if that is what this buffer has already.
+
+That counts only for strips that the pictures cover without gaps (the menu's background
+does): in others something from before can be seen. Whoever else draws calls
+R_PictureChanged
+=============
+*/
+#define PIC_STRIPS   ( MAXHEIGHT / PIC_STRIP + 1 )
+#define KEPT_BUFFERS 4
+
+uint r_texturechanges; // a texture's texels aren't what they were
+
+static struct
 {
-	int covered = 0;
+	const pixel_t *buffer;
+	uint          used;
+	uint64_t      strips[PIC_STRIPS]; // 0: don't know
+} kept[KEPT_BUFFERS];
+
+static uint64_t *keptstrips; // of the buffer that is drawn in
+static int      freshstrip;  // drawn in any case: whatever went wrong is gone two seconds later
+static int      solid[MAX_PICTURES], numsolid; // pictures that hide what is behind them
+
+void R_ForgetKept( void )
+{
+	memset( kept, 0, sizeof( kept ));
+}
+
+static uint64_t *R_KeptStrips( void )
+{
+	static uint clock;
+	int         n = 0;
+
+	for( int i = 0; i < KEPT_BUFFERS; i++ )
+	{
+		if( kept[i].buffer == vid.buffer )
+		{
+			n = i;
+			break;
+		}
+		if( kept[i].used < kept[n].used )
+			n = i;
+	}
+	if( kept[n].buffer != vid.buffer )
+	{
+		memset( &kept[n], 0, sizeof( kept[n] ));
+		kept[n].buffer = vid.buffer;
+	}
+	kept[n].used = ++clock;
+	return kept[n].strips;
+}
+
+void R_PictureChanged( void )
+{
+	memset( R_KeptStrips(), 0, sizeof( kept[0].strips ));
+}
+
+static inline uint64_t R_Mix( uint64_t key, uint64_t value )
+{
+	key = ( key ^ value ) * 0x9E3779B97F4A7C15ull;
+	return key ^ key >> 32;
+}
+
+static uint64_t R_PictureKey( const picture_t *pic )
+{
+	uint64_t key = R_Mix( r_texturechanges, pic->kind | pic->rendermode << 4 | pic->transparent << 12 | (uint64_t)pic->alpha << 16 | (uint64_t)pic->color << 32 );
+
+	key = R_Mix( key, (uint)pic->x | (uint64_t)(uint)pic->y << 32 );
+	key = R_Mix( key, (uint)pic->w | (uint64_t)(uint)pic->h << 32 );
+	key = R_Mix( key, pic->made ? pic->made : (uintptr_t)pic->texels );
+	key = R_Mix( key, (uint)pic->pitch | (uint64_t)pic->fstep << 32 );
+	key = R_Mix( key, (uint)pic->skip | (uint64_t)(uint)pic->th << 32 );
+	return R_Mix( key, (uint)pic->ph );
+}
+
+static uint64_t R_StripKey( int first, int top, int bottom )
+{
+	uint64_t key = 1;
 
 	for( int i = first; i < numpictures; i++ )
 	{
 		const picture_t *pic = &pictures[i];
 
-		if( pic->y >= bottom || pic->y + pic->h <= top )
-			continue;
-		if( pic->y > top || pic->y + pic->h < bottom || pic->x > covered || pic->transparent || pic->alpha < 255
-			|| pic->rendermode == kRenderTransAdd || pic->rendermode == kRenderScreenFadeModulate )
-			return false;
-		covered = Q_max( covered, pic->x + pic->w );
-		if( covered >= vid.width )
-			return true;
+		if( pic->kind != PIC_KEEP && pic->y < bottom && pic->y + pic->h > top )
+			key = R_Mix( key, pic->key );
+	}
+	return key ? key : 1;
+}
+
+// do these solid pictures, and those after them, cover these lines? (The background comes
+// in tiles)
+static qboolean R_StripCovered( int first, int top, int bottom )
+{
+	while( top < bottom )
+	{
+		int covered = 0, down = bottom; // lines from top to down
+
+		while( covered < vid.width )
+		{
+			int next = covered;
+
+			for( int i = first; i < numsolid; i++ )
+			{
+				const picture_t *pic = &pictures[solid[i]];
+
+				if( pic->y <= top && pic->y + pic->h > top && pic->x <= covered && pic->x + pic->w > next )
+				{
+					next = pic->x + pic->w;
+					down = Q_min( down, pic->y + pic->h );
+				}
+			}
+			if( next == covered )
+				return false;
+			covered = next;
+		}
+		top = down;
 	}
 
-	return false;
+	return true;
+}
+
+// the first picture that can be seen in these lines: those before it are behind others, all
+// of them. -1: what was there before the pictures can be seen
+static int R_FirstSeen( int top, int bottom )
+{
+	int covers = 0, not = numsolid;
+
+	if( !R_StripCovered( 0, top, bottom ))
+		return -1;
+
+	while( not - covers > 1 )
+	{
+		const int i = ( covers + not ) / 2;
+
+		if( R_StripCovered( i, top, bottom ))
+			covers = i;
+		else not = i;
+	}
+	return solid[covers];
 }
 
 static void R_DrawPictureStrips( void *arg )
@@ -517,13 +790,48 @@ static void R_DrawPictureStrips( void *arg )
 	while(( strip = atomic_fetch_add( &nextstrip, 1 )) * PIC_STRIP < vid.height )
 	{
 		const int top = strip * PIC_STRIP, bottom = Q_min( top + PIC_STRIP, vid.height );
-		int       i = 0;
+		const int      first = R_FirstSeen( top, bottom );
+		const uint64_t key = first >= 0 ? R_StripKey( first, top, bottom ) : 0;
 
-		if( pictures[0].kind == PIC_KEEP && R_StripCovered( 1, top, bottom ))
-			i = 1;
-		for( ; i < numpictures; i++ )
-			R_DrawPicture( &pictures[i], top, bottom );
+		if( key && key == keptstrips[strip] && strip != freshstrip )
+			continue;
+		for( int i = Q_max( first, 0 ); i < numpictures; i++ )
+			R_DrawPicture( &pictures[i], top, bottom, vid.buffer );
+		keptstrips[strip] = key;
 	}
+}
+
+/*
+=============
+R_OverPictures
+
+Where they are over these lines: a bit for so many pixels. And drawing them there: the HUD
+is drawn with the view under it (R_DrawView)
+=============
+*/
+uint64_t R_OverPictures( int top, int bottom, int block )
+{
+	uint64_t over = 0;
+
+	for( int i = 0; i < numpictures; i++ )
+	{
+		const picture_t *pic = &pictures[i];
+
+		if( pic->y < bottom && pic->y + pic->h > top )
+		{
+			const int from = pic->x / block, to = Q_min(( pic->x + pic->w - 1 ) / block, 63 );
+
+			if( from <= to )
+				over |= ( ~0ull >> ( 63 - to )) & ( ~0ull << from );
+		}
+	}
+	return over;
+}
+
+static void R_PicturesOver( int top, int bottom, pixel_t *pixels )
+{
+	for( int i = 0; i < numpictures; i++ )
+		R_DrawPicture( &pictures[i], top, bottom, pixels );
 }
 
 /*
@@ -537,6 +845,12 @@ void R_FinishPictures( void )
 {
 	int pixels = 0;
 
+	if( R_DrawView( numpictures ? R_PicturesOver : NULL ))
+	{
+		numpictures = 0;
+		numscaled = 0;
+		return;
+	}
 	if( !numpictures )
 		return;
 
@@ -545,13 +859,27 @@ void R_FinishPictures( void )
 
 	if( pixels > 20000 ) // (a HUD alone isn't worth waking the others)
 	{
+		numsolid = 0;
+		for( int i = 0; i < numpictures; i++ )
+		{
+			picture_t *pic = &pictures[i];
+
+			pic->key = R_PictureKey( pic );
+			if( pic->kind != PIC_KEEP && !pic->transparent && pic->alpha == 255
+				&& pic->rendermode != kRenderTransAdd && pic->rendermode != kRenderScreenFadeModulate )
+				solid[numsolid++] = i;
+		}
+		keptstrips = R_KeptStrips();
+		freshstrip = ( freshstrip + 1 ) % PIC_STRIPS;
+
 		atomic_store( &nextstrip, 0 );
 		R_RunJob( R_DrawPictureStrips, NULL );
 	}
 	else
 	{
 		for( int i = 0; i < numpictures; i++ )
-			R_DrawPicture( &pictures[i], 0, vid.height );
+			R_DrawPicture( &pictures[i], 0, vid.height, vid.buffer );
+		R_PictureChanged();
 	}
 	numpictures = 0;
 	numscaled = 0;
@@ -653,17 +981,26 @@ static void R_DrawStretchPicImplementation( int x, int y, int w, int h, int s1, 
 		R_FinishPictures();
 
 	const pixel_t *made = NULL;
+	uint64_t      from = 0;
 
 	if( skip == 0 && !transparent )
 		made = R_SmallPicture( pic, w, h, s1, t1, s2, t2 );
 	if( skip == 0 && !made )
+	{
 		made = R_ScaledOnce( w, h, buffer + t1 * pic->width + s1, pic->width, s2 - s1, t2 - t1, transparent );
+		if( made )
+		{
+			from = R_Mix((uintptr_t)( buffer + t1 * pic->width + s1 ), pic->width );
+			from = R_Mix( from, (uint)( s2 - s1 ) | (uint64_t)(uint)( t2 - t1 ) << 32 ) | 1;
+		}
+	}
 
 	picture_t *p = R_QueuePicture( PIC_PICTURE, x, y, w, height );
 
 	if( made )
 	{
 		p->texels = made;
+		p->made = from;
 		p->pitch = w;
 		p->fstep = 0x10000;
 		p->th = p->ph = 1;
@@ -676,6 +1013,12 @@ static void R_DrawStretchPicImplementation( int x, int y, int w, int h, int s1, 
 		p->skip = skip;
 		p->th = t2 - t1;
 		p->ph = h;
+		if( transparent && p->fstep > 0 && R_TrimPicture( pic ))
+		{
+			p->trim = (const short (*)[2])pic->trim + t1;
+			p->s1 = s1;
+			p->sw = s2 - s1;
+		}
 	}
 	p->transparent = transparent;
 }
@@ -765,7 +1108,8 @@ void GAME_EXPORT R_Set2DMode( qboolean enable )
 
 	if( enable )
 	{
-		R_FlushSpans(); // the view first
+		if( !R_ViewHeld( )) // (then it goes first anyway)
+			R_FlushSpans(); // the view first
 		RI.currententity = NULL;
 		RI.currentmodel = NULL;
 	}

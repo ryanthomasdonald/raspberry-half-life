@@ -1,0 +1,207 @@
+Scenes: who waits for the player isn't knocked out of his scene by a stray blow
+
+A scientist hangs at a vent (c1a1b) until the player comes, and is then pulled in. When the
+houndeye below attacked the player first, its blast hurt him too: that ended his scene, he hung
+there motionless, and the rest went on without him. The original game does the same.
+
+- Who waits for a scene doesn't feel what a monster meant for somebody else.
+- Who hangs in the air for a scene stays in it, as the original has it for all other such scenes.
+- Two soldiers in the hangar (c2a5f) run out of their vehicle again: a third one, who is not in the
+  map, had ended their scene in the moment it began. The original only does so a second later.
+- A save in which he has already been let go: he is taken back when the scene begins.
+
+--- a/dlls/combat.cpp
++++ b/dlls/combat.cpp
+@@ -28,6 +28,7 @@
+ #include "decals.h"
+ #include "animation.h"
+ #include "weapons.h"
++#include "scripted.h"
+ #include "func_break.h"
+ #include "game.h"
+ 
+@@ -817,6 +818,10 @@
+ 		return DeadTakeDamage( pevInflictor, pevAttacker, flDamage, bitsDamageType );
+ 	}
+ 
++	// waits for its scene, and somebody else was meant
++	if( m_pCine && m_pCine->IsStray( this, pevAttacker ) )
++		return 0;
++
+ 	if( pev->deadflag == DEAD_NO )
+ 	{
+ 		// no pain sound during death animation.
+@@ -870,7 +875,9 @@
+ 	// HACKHACK Don't kill monsters in a script.  Let them break their scripts first
+ 	if( m_MonsterState == MONSTERSTATE_SCRIPT )
+ 	{
+-		SetConditions( bits_COND_LIGHT_DAMAGE );
++		// a scene that must not be interrupted: this is only filtered out later when the player is near
++		if( !m_pCine || m_pCine->CanInterrupt() )
++			SetConditions( bits_COND_LIGHT_DAMAGE );
+ 		return 0;
+ 	}
+ 
+--- a/dlls/scripted.cpp
++++ b/dlls/scripted.cpp
+@@ -187,7 +187,7 @@
+ 
+ 		m_startTime = gpGlobals->time + 0.05f;
+ 	}
+-	else
++	else if( !TakeBack() )
+ 	{
+ 		// if not, try finding them
+ 		SetThink( &CCineMonster::CineThink );
+@@ -464,7 +464,7 @@
+ 	}
+ 	else
+ 	{
+-		CancelScript();
++		CancelScript( FALSE );	// those who were just taken go on, as in the original game
+ 		ALERT( at_aiconsole, "script \"%s\" can't find monster \"%s\"\n", STRING( pev->targetname ), STRING( m_iszEntity ) );
+ 		pev->nextthink = gpGlobals->time + 1.0f;
+ 	}
+@@ -628,9 +628,77 @@
+ 	m_interruptable = fAllow;
+ }
+ 
++//=========================================================
++// InTheAir - the scene's monster hangs where there is no floor
++// (somebody is pulled into a vent). Let go, he can only hang
++// there and never comes back into the scene.
++//=========================================================
++BOOL CCineMonster::InTheAir( void )
++{
++	TraceResult tr;
++
++	if( m_fMoveTo != 4 || FStringNull( m_iszIdle ) )
++		return FALSE;
++
++	UTIL_TraceLine( pev->origin + Vector( 0, 0, 1 ), pev->origin - Vector( 0, 0, 48 ), ignore_monsters, edict(), &tr );
++	return !tr.fStartSolid && tr.flFraction == 1.0f;
++}
++
++//=========================================================
++// TakeBack - the scene begins, but has lost its monster, which
++// still hangs there: a save from before this was mended.
++//=========================================================
++BOOL CCineMonster::TakeBack( void )
++{
++	if( !InTheAir() )
++		return FALSE;
++
++	edict_t *pentTarget = NULL;
++
++	while( !FNullEnt( pentTarget = FIND_ENTITY_BY_TARGETNAME( pentTarget, STRING( m_iszEntity ) ) ) )
++	{
++		if( !FBitSet( VARS( pentTarget )->flags, FL_MONSTER ) || ( VARS( pentTarget )->origin - pev->origin ).Length() > 64.0f )
++			continue;
++
++		CBaseMonster *pTarget = GetMonsterPointer( pentTarget );
++
++		if( pTarget && pTarget->CanPlaySequence( TRUE, SS_INTERRUPT_BY_NAME ) )
++		{
++			m_hTargetEnt = pTarget;
++			PossessEntity();
++			m_startTime = gpGlobals->time + 0.05f;
++			return TRUE;
++		}
++	}
++	return FALSE;
++}
++
++//=========================================================
++// IsStray - somebody waits in his place for the scene to begin,
++// and is hit by a monster that fights somebody else. That must
++// not end the scene before the player has seen it.
++//=========================================================
++BOOL CCineMonster::IsStray( CBaseMonster *pMonster, entvars_t *pevAttacker )
++{
++	if( FStringNull( m_iszIdle ) || pMonster->m_scriptState != SCRIPT_WAIT || FNullEnt( pevAttacker ) )
++		return FALSE;
++
++	// what a monster has thrown or spat
++	if( !FBitSet( pevAttacker->flags, FL_MONSTER | FL_CLIENT ) && !FNullEnt( pevAttacker->owner ) )
++		pevAttacker = VARS( pevAttacker->owner );
++
++	if( !FBitSet( pevAttacker->flags, FL_MONSTER ) )
++		return FALSE;
++
++	CBaseMonster *pAttacker = GetMonsterPointer( pevAttacker );
++	CBaseEntity *pEnemy = pAttacker ? (CBaseEntity *)pAttacker->m_hEnemy : NULL;
++
++	return pAttacker && pEnemy != pMonster;
++}
++
+ BOOL CCineMonster::CanInterrupt( void )
+ {
+-	if( !m_interruptable )
++	if( !m_interruptable || InTheAir() )
+ 		return FALSE;
+ 
+ 	CBaseEntity *pTarget = m_hTargetEnt;
+@@ -648,7 +716,7 @@
+ 	return SCRIPT_BREAK_CONDITIONS;
+ }
+ 
+-void ScriptEntityCancel( edict_t *pentCine )
++void ScriptEntityCancel( edict_t *pentCine, BOOL fJustTaken )
+ {
+ 	// make sure they are a scripted_sequence
+ 	if( FClassnameIs( pentCine, CLASSNAME ) )
+@@ -664,7 +732,7 @@
+ 		if( pTarget )
+ 		{
+ 			// make sure their monster is actually playing a script
+-			if( pTarget->m_MonsterState == MONSTERSTATE_SCRIPT || pTarget->m_IdealMonsterState == MONSTERSTATE_SCRIPT )
++			if( pTarget->m_MonsterState == MONSTERSTATE_SCRIPT || ( fJustTaken && pTarget->m_IdealMonsterState == MONSTERSTATE_SCRIPT ) )
+ 			{
+ 				// tell them do die
+ 				pTarget->m_scriptState = CCineMonster::SCRIPT_CLEANUP;
+@@ -676,13 +744,13 @@
+ }
+ 
+ // find all the cinematic entities with my targetname and stop them from playing
+-void CCineMonster::CancelScript( void )
++void CCineMonster::CancelScript( BOOL fJustTaken )
+ {
+ 	ALERT( at_aiconsole, "Cancelling script: %s\n", STRING( m_iszPlay ) );
+ 
+ 	if( !pev->targetname )
+ 	{
+-		ScriptEntityCancel( edict() );
++		ScriptEntityCancel( edict(), fJustTaken );
+ 		return;
+ 	}
+ 
+@@ -690,7 +758,7 @@
+ 
+ 	while( !FNullEnt( pentCineTarget ) )
+ 	{
+-		ScriptEntityCancel( pentCineTarget );
++		ScriptEntityCancel( pentCineTarget, fJustTaken );
+ 		pentCineTarget = FIND_ENTITY_BY_TARGETNAME( pentCineTarget, STRING( pev->targetname ) );
+ 	}
+ }
+--- a/dlls/scripted.h
++++ b/dlls/scripted.h
+@@ -69,7 +69,7 @@
+ 	virtual void PossessEntity( void );
+ 
+ 	void ReleaseEntity( CBaseMonster *pEntity );
+-	void CancelScript( void );
++	void CancelScript( BOOL fJustTaken = TRUE );
+ 	virtual BOOL StartSequence( CBaseMonster *pTarget, int iszSeq, BOOL completeOnEmpty );
+ 	virtual BOOL FCanOverrideState ( void );
+ 	void SequenceDone ( CBaseMonster *pMonster );
+@@ -77,6 +77,9 @@
+ 	BOOL	CanInterrupt( void );
+ 	void	AllowInterrupt( BOOL fAllow );
+ 	int		IgnoreConditions( void );
++	BOOL	InTheAir( void );
++	BOOL	TakeBack( void );
++	BOOL	IsStray( CBaseMonster *pMonster, entvars_t *pevAttacker );
+ 
+ 	string_t m_iszIdle;		// string index for idle animation
+ 	string_t m_iszPlay;		// string index for scripted animation
