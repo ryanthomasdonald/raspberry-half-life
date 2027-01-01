@@ -402,6 +402,50 @@ static HSPRITE pfnSPR_Sharp( const char *name )
 	return spr ? spr : -1;
 }
 
+// the train's controls and the like, which aren't in a list
+static struct { char name[64], sharp[64]; HSPRITE sprite; } spr_whole[8];
+
+// The sharp one, loaded when it is first needed. A sprite is known by its place, and
+// after a level change something else could be there: the first new weapon's pictures were
+// drawn for the digits
+static const model_t *SPR_GetSharp( HSPRITE *sprite, const char *name )
+{
+	if( *sprite > 0 && Q_stricmp( clgame.sprites[*sprite - 1].name, name ))
+		*sprite = 0;
+	if( !*sprite )
+		*sprite = pfnSPR_Sharp( name );
+	return CL_GetSpritePointer( *sprite );
+}
+
+/*
+====================
+SPR_KeepSharp
+
+A new level: the game says again which sprites it wants, and the others are let go. It
+doesn't know of these. And those that weren't needed yet are loaded now, not when the health
+first has a 9 in it
+====================
+*/
+static void SPR_KeepOne( HSPRITE sprite, const char *name )
+{
+	if( sprite > 0 && clgame.sprites[sprite - 1].needload == NL_FREE_UNUSED && !Q_stricmp( clgame.sprites[sprite - 1].name, name ))
+		clgame.sprites[sprite - 1].needload = NL_PRESENT;
+}
+
+void SPR_KeepSharp( void )
+{
+	const qboolean enlarged = refState.height > clgame.scrInfo.iHeight; // (or they aren't used)
+
+	for( int i = 0; i < num_sharp; i++ )
+	{
+		SPR_KeepOne( spr_sharp[i].sprite, spr_sharp[i].sharp );
+		if( enlarged )
+			SPR_GetSharp( &spr_sharp[i].sprite, spr_sharp[i].sharp );
+	}
+	for( int i = 0; i < ARRAYSIZE( spr_whole ); i++ )
+		SPR_KeepOne( spr_whole[i].sprite, spr_whole[i].sharp );
+}
+
 // rc: the part of the old sprite. Turned into that of the sharp one
 static const model_t *SPR_FindSharp( const model_t *sprite, wrect_t *rc, int width, int height )
 {
@@ -419,10 +463,7 @@ static const model_t *SPR_FindSharp( const model_t *sprite, wrect_t *rc, int wid
 			|| Q_stricmp( s->name, sprite->name ))
 			continue;
 
-		if( !s->sprite )
-			s->sprite = pfnSPR_Sharp( s->sharp );
-
-		const model_t *mod = CL_GetSpritePointer( s->sprite );
+		const model_t *mod = SPR_GetSharp( &s->sprite, s->sharp );
 
 		if( !mod )
 			return NULL;
@@ -437,22 +478,18 @@ static const model_t *SPR_FindSharp( const model_t *sprite, wrect_t *rc, int wid
 	// those that aren't in a list, and drawn whole: pain, the train's controls
 	if( !Q_strnicmp( sprite->name, "sprites/640_", 12 ) && rc->left == 0 && rc->top == 0 && rc->right == width && rc->bottom == height )
 	{
-		static struct { char name[64]; HSPRITE sprite; } whole[8];
 		int i;
 
-		for( i = 0; i < ARRAYSIZE( whole ) && whole[i].name[0] && Q_stricmp( whole[i].name, sprite->name ); i++ );
-		if( i == ARRAYSIZE( whole ))
+		for( i = 0; i < ARRAYSIZE( spr_whole ) && spr_whole[i].name[0] && Q_stricmp( spr_whole[i].name, sprite->name ); i++ );
+		if( i == ARRAYSIZE( spr_whole ))
 			return NULL;
-		if( !whole[i].name[0] )
+		if( !spr_whole[i].name[0] )
 		{
-			char name[64];
-
-			Q_strncpy( whole[i].name, sprite->name, sizeof( whole[i].name ));
-			Q_snprintf( name, sizeof( name ), "sprites/1280_%s", sprite->name + 12 );
-			whole[i].sprite = pfnSPR_Sharp( name );
+			Q_strncpy( spr_whole[i].name, sprite->name, sizeof( spr_whole[i].name ));
+			Q_snprintf( spr_whole[i].sharp, sizeof( spr_whole[i].sharp ), "sprites/1280_%s", sprite->name + 12 );
 		}
 
-		const model_t *mod = CL_GetSpritePointer( whole[i].sprite );
+		const model_t *mod = SPR_GetSharp( &spr_whole[i].sprite, spr_whole[i].sharp );
 		int w, h;
 
 		if( !mod )
