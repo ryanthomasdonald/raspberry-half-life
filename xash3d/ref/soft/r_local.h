@@ -921,6 +921,11 @@ void R_RunJob( void (*job)( void *arg ), void *arg );
 void R_QueueTriangle( const finalvert_t *a, const finalvert_t *b, const finalvert_t *c );
 void R_FlushSpans( void );
 void R_KickSpans( void );
+void R_WholeWorld( qboolean whole );
+void R_HoldView( void );
+qboolean R_ViewHeld( void );
+qboolean R_DrawView( void (*pictures)( int top, int bottom, pixel_t *pixels ));
+uint64_t R_OverPictures( int top, int bottom, int block );
 void R_NoWorldDepth( void );
 void R_FinishSpans( unsigned int batch );
 

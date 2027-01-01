@@ -32,6 +32,7 @@ RHL_FRAME_CSV=file: every frame, for tests on a PC.
 #include "client.h"
 #include "library.h"
 #include "rpi.h"
+#include "hw/video.h"
 
 #define SLOW_MS     16.7
 #define MAX_LINES   500
@@ -73,6 +74,7 @@ static struct
 	double   slowest;
 	char     slowest_name[64];
 	double   started;
+	double   picture, memory;  // seconds to read a megabyte of each (SL_MeasureMemory)
 
 	slowmap_t maps[MAX_MAPS];
 	int      nummaps;
@@ -84,6 +86,7 @@ static struct
 	FILE     *csv;
 	double   *ref_drawing; // libref_soft's own account
 	double   last_drawing;
+	double   *ref_late, last_late; // of that, while the HUD was drawn
 } sl;
 
 /*
@@ -314,6 +317,40 @@ void RPi_LoadedFile( const char *name, double seconds )
 	}
 }
 
+/*
+Glass, smoke, the HUD and the fades read what is there already. The picture is in
+memory that the display reads from too, which should be as fast as any other. Is it?
+*/
+static double SL_ReadSeconds( const void *memory, size_t size )
+{
+	typedef unsigned int uint4 __attribute__(( vector_size( 16 )));
+	const uint4   *p = memory;
+	volatile uint sink;
+	uint4         sum = { 0 };
+	const double  from = SL_Now();
+
+	for( size_t i = 0; i < size / sizeof( *p ); i += 4 )
+		sum ^= p[i] ^ p[i + 1] ^ p[i + 2] ^ p[i + 3];
+	sink = sum[0] ^ sum[1] ^ sum[2] ^ sum[3];
+	(void)sink;
+	return ( SL_Now() - from ) * ( 1 << 20 ) / size;
+}
+
+static void SL_MeasureMemory( void )
+{
+	const uint32_t *picture = rv_frame();
+	const size_t   size = (size_t)refState.width * refState.height * 4 & ~(size_t)63;
+	byte           *other;
+
+	sl.picture = -1.0; // (it was asked)
+	if( !picture || size < ( 1 << 20 ) || !( other = malloc( size * 2 )))
+		return;
+	memset( other, 1, size * 2 ); // (the first half isn't in the caches any more)
+	sl.memory = SL_ReadSeconds( (const void *)(((uintptr_t)other + 63 ) & ~(uintptr_t)63 ), size );
+	sl.picture = SL_ReadSeconds( picture, size );
+	free( other );
+}
+
 static void SL_Write( void )
 {
 	file_t *f = FS_Open( "slow-frames.txt", "w", true );
@@ -329,6 +366,10 @@ static void SL_Write( void )
 	FS_Printf( f, "Raspberry Half-Life: where the time goes (ms a frame; %.1f is 60 FPS)\n", SLOW_MS );
 	FS_Printf( f, "Engine: %s. Running for %.1f minutes.\n", COM_StringEmptyOrNULL( engine ) ? "?" : engine, ( sl.written - sl.began ) / 60.0 );
 	FS_Printf( f, "(A new file each time the game starts. The Pi has no clock: ignore the file's date.)\n\n" );
+	if( sl.picture > 0.0 )
+		FS_Printf( f, "To read a megabyte: %.2f ms from the picture, %.2f from other memory.\n\n", sl.picture * 1e3, sl.memory * 1e3 );
+	else if( sl.picture < 0.0 )
+		FS_Printf( f, "The picture is drawn in other memory, and copied to the display.\n\n" );
 	for( int i = 0; i < sl.nummaps; i++ )
 	{
 		const slowmap_t *m = &sl.maps[i];
@@ -369,9 +410,20 @@ static void SL_FrameDone( double now )
 		const double drawing = *sl.ref_drawing - sl.last_drawing;
 
 		sl.last_drawing = *sl.ref_drawing;
-		if( drawing >= 0.0 && drawing <= sl.spent[RP_VIEW] )
+		// most of it waits for the HUD, and is drawn with it
+		double late = 0.0;
+
+		if( !sl.ref_late )
+			sl.ref_late = COM_GetProcAddress( ref.hInstance, "r_drawing_2d_seconds" );
+		if( sl.ref_late )
 		{
-			sl.spent[RP_VIEW] -= drawing;
+			late = *sl.ref_late - sl.last_late;
+			sl.last_late = *sl.ref_late;
+		}
+		if( late >= 0.0 && late <= sl.spent[RP_HUD] && drawing >= late && drawing - late <= sl.spent[RP_VIEW] )
+		{
+			sl.spent[RP_VIEW] -= drawing - late;
+			sl.spent[RP_HUD] -= late;
 			sl.spent[RP_DRAWING] += drawing;
 		}
 	}
@@ -499,6 +551,8 @@ void RPi_SlowFrameEnd( void )
 		SL_FrameDone( now );
 
 	// (not in the middle of play for each slow frame)
+	if( sl.unsaved && !sl.saved && !sl.csv && sl.picture == 0.0 )
+		SL_MeasureMemory();
 	if( sl.unsaved && now - sl.written > ( sl.saved ? WRITE_EVERY : WRITE_FIRST ))
 		SL_Write();
 }
@@ -521,6 +575,7 @@ void RPi_SlowFrameStart( void )
 void RPi_SlowShutdown( void )
 {
 	sl.ref_drawing = NULL;
+	sl.ref_late = NULL;
 	PR_Stop();
 	if( sl.on == 1 && sl.nummaps )
 		SL_Write();

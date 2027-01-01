@@ -590,17 +590,17 @@ static const short ( *R_TrimPicture( image_t *pic ))[2]
 =============
 R_DrawPicture
 
-The lines from top to bottom of one
+The lines from top to bottom of one. pixels: where the screen's first line is, or would be
 =============
 */
-static void R_DrawPicture( const picture_t *pic, int top, int bottom )
+static void R_DrawPicture( const picture_t *pic, int top, int bottom, pixel_t *pixels )
 {
 	top = Q_max( top, pic->y );
 	bottom = Q_min( bottom, pic->y + pic->h );
 
 	for( int y = top; y < bottom; y++ )
 	{
-		pixel_t *dest = vid.buffer + y * vid.rowbytes + pic->x;
+		pixel_t *dest = pixels + y * vid.rowbytes + pic->x;
 
 		if( pic->kind == PIC_KEEP )
 			memcpy( dest, pic->last + y * vid.rowbytes, pic->w * sizeof( *dest ));
@@ -796,9 +796,42 @@ static void R_DrawPictureStrips( void *arg )
 		if( key && key == keptstrips[strip] && strip != freshstrip )
 			continue;
 		for( int i = Q_max( first, 0 ); i < numpictures; i++ )
-			R_DrawPicture( &pictures[i], top, bottom );
+			R_DrawPicture( &pictures[i], top, bottom, vid.buffer );
 		keptstrips[strip] = key;
 	}
+}
+
+/*
+=============
+R_OverPictures
+
+Where they are over these lines: a bit for so many pixels. And drawing them there: the HUD
+is drawn with the view under it (R_DrawView)
+=============
+*/
+uint64_t R_OverPictures( int top, int bottom, int block )
+{
+	uint64_t over = 0;
+
+	for( int i = 0; i < numpictures; i++ )
+	{
+		const picture_t *pic = &pictures[i];
+
+		if( pic->y < bottom && pic->y + pic->h > top )
+		{
+			const int from = pic->x / block, to = Q_min(( pic->x + pic->w - 1 ) / block, 63 );
+
+			if( from <= to )
+				over |= ( ~0ull >> ( 63 - to )) & ( ~0ull << from );
+		}
+	}
+	return over;
+}
+
+static void R_PicturesOver( int top, int bottom, pixel_t *pixels )
+{
+	for( int i = 0; i < numpictures; i++ )
+		R_DrawPicture( &pictures[i], top, bottom, pixels );
 }
 
 /*
@@ -812,6 +845,12 @@ void R_FinishPictures( void )
 {
 	int pixels = 0;
 
+	if( R_DrawView( numpictures ? R_PicturesOver : NULL ))
+	{
+		numpictures = 0;
+		numscaled = 0;
+		return;
+	}
 	if( !numpictures )
 		return;
 
@@ -839,7 +878,7 @@ void R_FinishPictures( void )
 	else
 	{
 		for( int i = 0; i < numpictures; i++ )
-			R_DrawPicture( &pictures[i], 0, vid.height );
+			R_DrawPicture( &pictures[i], 0, vid.height, vid.buffer );
 		R_PictureChanged();
 	}
 	numpictures = 0;
@@ -1069,7 +1108,8 @@ void GAME_EXPORT R_Set2DMode( qboolean enable )
 
 	if( enable )
 	{
-		R_FlushSpans(); // the view first
+		if( !R_ViewHeld( )) // (then it goes first anyway)
+			R_FlushSpans(); // the view first
 		RI.currententity = NULL;
 		RI.currentmodel = NULL;
 	}

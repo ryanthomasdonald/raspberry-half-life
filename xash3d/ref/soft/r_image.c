@@ -273,6 +273,8 @@ upload texture into video memory
 static qboolean GL_UploadTexture( image_t *tex, rgbdata_t *pic )
 {
 	r_texturechanges++;
+	if( R_ViewHeld( ) && tex && tex->pixels[0] )
+		R_FinishPictures(); // (it may be in the view)
 	if( tex && tex->trim )
 	{
 		R_FinishPictures(); // (it may be in the queue)

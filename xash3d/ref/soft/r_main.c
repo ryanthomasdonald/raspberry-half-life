@@ -1110,6 +1110,8 @@ void GAME_EXPORT R_RenderScene( void )
 	// begin a new frame
 	tr.framecount++;
 	r_newtexels = 0;
+	if( R_ViewHeld( ))
+		R_FinishPictures(); // (this frame has another view)
 	R_DiscardSpans(); // (left by an error)
 
 	if( tr.map_unload )
@@ -1142,7 +1144,7 @@ void GAME_EXPORT R_RenderScene( void )
 
 	R_DrawEntitiesOnList();
 
-	R_FlushSpans();
+	R_HoldView(); // it is drawn with the HUD
 
 //	R_EndGL();
 }
@@ -1162,6 +1164,8 @@ R_BeginFrame
 */
 void GAME_EXPORT R_BeginFrame( qboolean clearScene )
 {
+	if( R_ViewHeld( ))
+		R_DiscardSpans(); // (left by an error)
 	R_Set2DMode( true );
 	r_smalltexels = 0;
 
