@@ -31,7 +31,6 @@ static struct
 	qboolean cursor_placed;
 	qboolean grab;
 	VGUI_DefaultCursor cursor;
-	int      cursor_texture;
 } in = { .numlock = true, .cursor = dc_arrow };
 
 /*
@@ -341,66 +340,86 @@ There is no window system to show one: it's drawn over everything else, as large
 on every screen (the game's frame is scaled up)
 ==============
 */
-#define CURSOR_W     12
-#define CURSOR_H     19
-#define CURSOR_TEX_W 16
-#define CURSOR_TEX_H 32
+// An arrow, white with a black edge, in units of 1/480 of the screen's height. Made in the size
+// it has on the screen: enlarging a small picture left black dots around it
+#define CURSOR_W     13
+#define CURSOR_H     20
+#define CURSOR_EDGE  1.0f
 
-static const char cursor_art[CURSOR_H][CURSOR_W + 1] =
+static const float cursor_shape[][2] =
 {
-	"X           ",
-	"XX          ",
-	"X.X         ",
-	"X..X        ",
-	"X...X       ",
-	"X....X      ",
-	"X.....X     ",
-	"X......X    ",
-	"X.......X   ",
-	"X........X  ",
-	"X.....XXXXX ",
-	"X..X..X     ",
-	"X.X X..X    ",
-	"XX  X..X    ",
-	"X    X..X   ",
-	"     X..X   ",
-	"      X..X  ",
-	"      X..X  ",
-	"       XX   ",
+	{ 1.0f, 1.8f }, { 1.0f, 13.6f }, { 3.8f, 10.9f }, { 6.3f, 16.9f }, { 8.2f, 16.1f }, { 5.7f, 10.2f }, { 9.4f, 10.2f },
 };
+
+static struct
+{
+	int   texture, w, h;
+	float scale;
+} cursor;
 
 void RPi_ForgetCursor( void )
 {
-	in.cursor_texture = 0; // (the renderer was restarted)
+	cursor.texture = 0; // (the renderer was restarted)
 }
 
-static void RPi_LoadCursor( void )
+// How far a point is from the arrow; inside it is less than 0
+static float RPi_CursorDistance( float x, float y )
 {
-	byte pixels[CURSOR_TEX_W * CURSOR_TEX_H * 4] = { 0 };
+	const int n = ARRAYSIZE( cursor_shape );
+	float     nearest = 1e9f;
+	qboolean  inside = false;
 
-	for( int y = 0; y < CURSOR_H; y++ )
+	for( int i = 0, j = n - 1; i < n; j = i++ )
 	{
-		for( int x = 0; x < CURSOR_W; x++ )
-		{
-			byte *px = &pixels[( y * CURSOR_TEX_W + x ) * 4];
+		const float *a = cursor_shape[j], *b = cursor_shape[i];
+		const float dx = b[0] - a[0], dy = b[1] - a[1];
+		const float along = bound( 0.0f, (( x - a[0] ) * dx + ( y - a[1] ) * dy ) / ( dx * dx + dy * dy ), 1.0f );
+		const float ex = x - a[0] - along * dx, ey = y - a[1] - along * dy;
 
-			if( cursor_art[y][x] == ' ' )
-				continue;
-			px[0] = px[1] = px[2] = cursor_art[y][x] == 'X' ? 0 : 255;
-			px[3] = 255;
+		nearest = Q_min( nearest, ex * ex + ey * ey );
+		if(( a[1] > y ) != ( b[1] > y ) && x < a[0] + ( y - a[1] ) * dx / dy )
+			inside = !inside;
+	}
+	return inside ? -sqrt( nearest ) : sqrt( nearest );
+}
+
+static void RPi_LoadCursor( float scale )
+{
+	cursor.scale = scale;
+	cursor.w = CURSOR_W * scale + 1;
+	cursor.h = CURSOR_H * scale + 1;
+
+	// (its straight left side begins with a whole pixel)
+	const float left = scale - Q_rint( scale ) + 0.5f;
+	byte *pixels = Mem_Malloc( host.mempool, cursor.w * cursor.h * 4 );
+
+	for( int y = 0; y < cursor.h; y++ )
+	{
+		for( int x = 0; x < cursor.w; x++ )
+		{
+			const float d = RPi_CursorDistance(( x + left ) / scale, ( y + 0.5f ) / scale ) * scale; // in pixels
+			const float white = bound( 0.0f, 0.5f - d, 1.0f );
+			const float all = bound( 0.0f, 0.5f + CURSOR_EDGE * scale - d, 1.0f );
+			byte       *px = &pixels[( y * cursor.w + x ) * 4];
+
+			px[0] = px[1] = px[2] = all > 0.0f ? white / all * 255.0f + 0.5f : 0;
+			px[3] = all * 255.0f + 0.5f;
 		}
 	}
 
 	rgbdata_t pic = {
-		.width = CURSOR_TEX_W,
-		.height = CURSOR_TEX_H,
+		.width = cursor.w,
+		.height = cursor.h,
 		.type = PF_RGBA_32,
-		.size = sizeof( pixels ),
+		.size = cursor.w * cursor.h * 4,
 		.flags = IMAGE_HAS_COLOR|IMAGE_HAS_ALPHA,
 		.buffer = pixels,
 	};
 
-	in.cursor_texture = GL_LoadTextureInternal( "*rpi_cursor", &pic, TF_IMAGE|TF_NEAREST );
+	if( cursor.texture )
+		ref.dllFuncs.GL_FreeTexture( cursor.texture );
+	cursor.texture = GL_LoadTextureInternal( "*rpi_cursor", &pic, TF_IMAGE|TF_NEAREST );
+	Mem_Free( pixels );
 }
 
 void Platform_DrawCursor( void )
@@ -410,16 +429,15 @@ void Platform_DrawCursor( void )
 	if( in.grab || in.cursor == dc_none )
 		return;
 
-	if( !in.cursor_texture )
-		RPi_LoadCursor();
-	if( !in.cursor_texture )
-		return;
-
 	const float scale = Q_max( 1.0f, refState.height / 480.0f );
+
+	if( !cursor.texture || cursor.scale != scale )
+		RPi_LoadCursor( scale );
+	if( !cursor.texture )
+		return;
 
 	ref.dllFuncs.GL_SetRenderMode( kRenderTransAlpha );
 	ref.dllFuncs.Color4ub( 255, 255, 255, 255 );
-	ref.dllFuncs.R_DrawStretchPic( in.cursor_x, in.cursor_y, CURSOR_W * scale, CURSOR_H * scale,
-		0.0f, 0.0f, (float)CURSOR_W / CURSOR_TEX_W, (float)CURSOR_H / CURSOR_TEX_H, in.cursor_texture );
+	ref.dllFuncs.R_DrawStretchPic( in.cursor_x, in.cursor_y, cursor.w, cursor.h, 0.0f, 0.0f, 1.0f, 1.0f, cursor.texture );
 }
 #endif // XASH_INPUT == INPUT_RPI

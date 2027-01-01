@@ -1380,6 +1380,95 @@ static void Mod_LoadMapSprite( model_t *mod, const void *buffer, size_t size, qb
 }
 
 /*
+====================
+SPR_AlignDigits
+
+Each of the HUD's digits has a box of the same size, but they don't stand in them alike:
+the 7 is too far to the right, the 0 and the 5 to the left, and in all sizes but the smallest
+the 3 and the 7 are a row lower than the rest. Now they are in the middle of their boxes, and
+on one line. (All boxes stay the same, or a number would jump sideways as it changes)
+====================
+*/
+static void SPR_AlignDigits( const char *name, byte *buf, size_t size )
+{
+	static const struct { const char *name; int pitch, w, h, row; } sheets[] =
+	{
+	{ "sprites/320hud2.spr", 12, 12, 16, 0 }, // (all ten in one picture; its boxes have the free column on the right)
+	{ "sprites/640hud7.spr", 24, 20, 24, 1 },
+	{ "sprites/1280/hud_number_", 0, 40, 48, 2 },
+	{ "sprites/2560/hud_number_", 0, 60, 72, 3 },
+	};
+	const dsprite_hl_t *head = (const dsprite_hl_t *)buf;
+	const size_t palette = sizeof( *head ) + sizeof( short ), first = palette + 256 * 3 + sizeof( int ); // (the frame's type)
+	dspriteframe_t frame;
+	short colors;
+	int set, digit = 0, last = 9;
+
+	for( set = 0; set < ARRAYSIZE( sheets ) && Q_strnicmp( name, sheets[set].name, Q_strlen( sheets[set].name )); set++ );
+	if( set == ARRAYSIZE( sheets ) || size < first + sizeof( frame ) || head->ident != IDSPRITEHEADER || head->version != SPRITE_VERSION_HL )
+		return;
+
+	const int w = sheets[set].w, h = sheets[set].h;
+
+	if( !sheets[set].pitch )
+	{
+		const char *end = name + Q_strlen( sheets[set].name );
+
+		if( end[0] < '0' || end[0] > '9' || Q_stricmp( end + 1, ".spr" ))
+			return;
+		digit = last = end[0] - '0';
+	}
+
+	memcpy( &colors, buf + sizeof( *head ), sizeof( colors ));
+	memcpy( &frame, buf + first, sizeof( frame ));
+	if( colors != 256 || frame.width < ( last - digit ) * sheets[set].pitch + w || frame.height < h || frame.width > 4096 || frame.height > 4096
+		|| size < first + sizeof( frame ) + (size_t)frame.width * frame.height )
+		return;
+
+	for( ; digit <= last; digit++ )
+	{
+		byte *cell = buf + first + sizeof( frame ) + digit * sheets[set].pitch * ( sheets[set].pitch != 0 );
+		byte old[60 * 72];
+		int  left = w, right = -1, top = h, black = -1; // where it is; faint edges don't count sideways
+
+		for( int y = 0; y < h; y++ )
+		{
+			for( int x = 0; x < w; x++ )
+			{
+				const int   index = old[y * w + x] = cell[y * frame.width + x];
+				const byte *rgb = buf + palette + index * 3;
+				const int   light = Q_max( rgb[0], Q_max( rgb[1], rgb[2] ));
+
+				if( light == 0 )
+					black = index;
+				else top = Q_min( top, y );
+				if( light >= 96 )
+				{
+					left = Q_min( left, x );
+					right = Q_max( right, x );
+				}
+			}
+		}
+		if( right < 0 || black < 0 )
+			continue;
+
+		// (half a pixel stays as it is)
+		const int over = ( w - ( w == 12 ? 2 : 1 )) - ( left + right ), aside = over / 2;
+		const int up = ( digit == 3 || digit == 7 ) && top >= sheets[set].row ? sheets[set].row : 0;
+
+		for( int y = 0; y < h; y++ )
+		{
+			for( int x = 0; x < w; x++ )
+			{
+				const int fx = x - aside, fy = y + up;
+
+				cell[y * frame.width + x] = fx >= 0 && fx < w && fy < h ? old[fy * w + fx] : black;
+			}
+		}
+	}
+}
+
+/*
 =============
 CL_LoadHudSprite
 
@@ -1424,6 +1513,7 @@ static qboolean CL_LoadHudSprite( const char *szSpriteName, model_t *m_pSprite, 
 		Mod_LoadMapSprite( m_pSprite, buf, size, &loaded );
 	else
 	{
+		SPR_AlignDigits( szSpriteName, buf, size );
 		Mod_LoadSpriteModel( m_pSprite, buf, size, &loaded );
 		ref.dllFuncs.Mod_ProcessRenderData( m_pSprite, true, buf, size );
 	}
