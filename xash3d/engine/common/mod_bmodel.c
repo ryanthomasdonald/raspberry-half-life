@@ -1385,6 +1385,83 @@ static void Mod_FindModelOrigin( const char *entities, const char *modelname, ve
 }
 
 /*
+=================
+Mod_FindModelOrigins
+
+The same for all of a map's models at once: a map has up to some hundred of them, and
+its text was read from the start for each one. false: something is wrong with the text (or
+strange), and Mod_FindModelOrigin has to deal with it.
+=================
+*/
+typedef struct
+{
+	vec3_t   origin;
+	qboolean found;
+} modelorigin_t;
+
+static qboolean Mod_FindModelOrigins( const char *entities, modelorigin_t *origins, int count )
+{
+	char	*pfile = (char *)entities;
+	string	keyname;
+	char	token[2048];
+	vec3_t	origin = { 0.0f, 0.0f, 0.0f };
+
+	if( !entities )
+		return false;
+
+	while(( pfile = COM_ParseFile( pfile, token, sizeof( token ))) != NULL )
+	{
+		int model = 0;
+
+		if( token[0] != '{' )
+			return false;
+		VectorClear( origin );
+
+		while( 1 )
+		{
+			if(( pfile = COM_ParseFile( pfile, token, sizeof( token ))) == NULL )
+				return false;
+			if( token[0] == '}' )
+				break;
+			Q_strncpy( keyname, token, sizeof( keyname ));
+
+			if(( pfile = COM_ParseFile( pfile, token, sizeof( token ))) == NULL || token[0] == '}' )
+				return false;
+
+			if( !Q_stricmp( keyname, "model" ) && token[0] == '*' )
+			{
+				char name[16];
+				const int i = Q_atoi( token + 1 );
+
+				Q_snprintf( name, sizeof( name ), "*%i", i );
+				if( i > 0 && i < count && !Q_strcmp( name, token ))
+				{
+					if( model && model != i )
+						return false; // two of them
+					model = i;
+				}
+			}
+			if( !Q_stricmp( keyname, "origin" ))
+				Q_atov( origin, token, 3 );
+		}
+
+		if( model && !origins[model].found )
+		{
+			origins[model].found = true;
+			VectorCopy( origin, origins[model].origin );
+		}
+	}
+
+	// (a model that nothing uses gets the last one, as before)
+	for( int i = 0; i < count; i++ )
+	{
+		if( !origins[i].found )
+			VectorCopy( origin, origins[i].origin );
+	}
+	return true;
+}
+
+/*
 ==================
 Mod_CheckWaterAlphaSupport
 
@@ -2147,6 +2224,9 @@ static void Mod_SetupSubmodels( model_t *mod, dbspmodel_t *bmod )
 	const char *name = mod->name;
 	model_t *world = mod; // submodels might want to share hulls
 
+	modelorigin_t *origins = Mem_Calloc( mod->mempool, ( mod->numsubmodels + 1 ) * sizeof( *origins ));
+	const qboolean known = Mod_FindModelOrigins( mod->entities, origins, mod->numsubmodels );
+
 	mod->numframes = 2;	// regular and alternate animation
 
 	// set up the submodels
@@ -2187,7 +2267,10 @@ static void Mod_SetupSubmodels( model_t *mod, dbspmodel_t *bmod )
 			char temp[MAX_VA_STRING];
 
 			Q_snprintf( temp, sizeof( temp ), "*%i", i );
-			Mod_FindModelOrigin( world->entities, temp, bm->origin );
+			if( !known )
+				Mod_FindModelOrigin( world->entities, temp, bm->origin );
+			else if( VectorIsNull( bm->origin ))
+				VectorCopy( origins[i].origin, bm->origin );
 
 			// mark models that have origin brushes
 			if( !VectorIsNull( bm->origin ))
@@ -2228,6 +2311,7 @@ static void Mod_SetupSubmodels( model_t *mod, dbspmodel_t *bmod )
 		}
 	}
 
+	Mem_Free( origins );
 	if( bmod->clipnodes_out != NULL )
 		Mem_Free( bmod->clipnodes_out );
 }
