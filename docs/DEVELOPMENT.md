@@ -83,6 +83,36 @@ some pictures; and the level change itself.
 A trap: copies of `build-arm` keep the path of the original, and never rebuild. Give
 `scripts/arm-run.sh` a new `RHL_ARM_BUILD` instead.
 
+**From the Pi 5 PC** (2027-01-01). `ryanthomasdonald/pi-5-pc`, a menu for DOOM, Quake and
+Half-Life in one case, has this repository as a submodule, and had its improvements as
+patches on top (`hub/patches/half-life`, `rhl-gamecode`, `linux`). They are in here now, but
+for three that only make sense there: telling the front of the case how the game goes
+(`0001`), its own path for the game (`0002`), and its font (`all/0001`). Those three still fit
+on top of this. What came over, and what was measured there, on a Pi 5 in 1920x1200:
+
+* Sizes up to 1920x1200, in the screen's shape (`VID_OwnHeight`). 4K screens at 1080p: a
+  kernel patch calls that their preferred mode, so the screen never changes modes.
+* **Strips** (`R_DrawStrip`, `R_HoldView`): what glows or fades reads what is there already, and
+  fetched it from the memory. Now a strip with much over it (`OVER_MUCH`) waits until all of
+  the view and the HUD are known, is drawn in the core's own cache, and written out once.
+  `c1a0e` 9.4 ms down to 7.1, `c1a0c` 10.1 to 6.7. **Not measured on a Pi 4 yet**: there a
+  strip is 123 KB at 1280x800, and four cores share 1 MB, where a Pi 5's have 512 KB each.
+* Menus only draw the strips that changed (`R_StripKey`): 15.3 ms down to 4.8.
+* Marks on walls are loaded with the level, and `FS_Search` uses the lists of folders it has:
+  no stops of 30 to 80 ms in a fight.
+* Level changes: no file sizes for a single player, the map's text read once
+  (`Mod_FindModelOrigins`), and FAT keeps its folders when the card is made read-only (a kernel
+  patch). Was 122 to 146 ms on a Pi 5; the new number is still to come.
+* The HUD's large pictures stay over a level change (`SPR_KeepSharp`), its digits are in line
+  (`SPR_AlignDigits`), and the cursor is drawn in the size it has (`RPi_LoadCursor`).
+* Game code: saves of Steam's Half-Life (crates, barrels and chargers were read as empty), and
+  scenes that no stray blow ends.
+
+Checked here again: 108 frames of the cascade and 52 of other places are the same with and
+without drawing in the cache, and the view is as in update 22. (The test's clock moves each
+time it is asked: two builds that ask differently often show beams a moment apart. Compare
+one build with a switch instead.)
+
 **The Pi 5 image** (`RHL_BOARD=pi5`) is Raspberry DOOM's, proven on hardware: the
 same kernel commit with bcm2712's configuration and 4K pages, code for the
 Cortex-A76, no GPU firmware on the card (it is in the Pi's EEPROM), sound over
@@ -208,6 +238,7 @@ Then: Opposing Force and Blue Shift.
   froze (`R_ClearDecals`: walls kept their lists of marks, whose entries were reused).
 * Pictures drawn in normal mode kept their transparent parts, which OpenGL doesn't: the
   loading screen had holes where it is black.
+* After a level change the HUD's large pictures were others: a 9 for the health's cross.
 * The resolution was only saved on a proper quit: pull the plug, and it was lost.
 * `FS_Printf` of a text longer than its buffer used its arguments twice, and crashed.
 * The loading picture is made for 4:3, was drawn as wide as the screen, and hung from its
@@ -222,6 +253,9 @@ Worth offering upstream.
 
 ## Traps already hit (don't repeat them)
 
+* **`*.d` in `.gitignore` also matches the folder `init.d`**: `S10mdev` was only on the
+  machine it was written on, and images built from a clone went without it. Look at
+  `git status --ignored` now and then.
 * **macOS leaves a `._name` beside every file it copies to the card.** They match
   `*.HL?`, `*.wad`, `*.sav`..., and the engine refuses to open names starting
   with a dot: the first autosave (stepping out of the tram) crashed. Our
